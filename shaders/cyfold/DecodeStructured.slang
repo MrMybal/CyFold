@@ -11,6 +11,28 @@ import CyFoldShared;
 
 [[vk::push_constant]] cyfold::gpu::DispatchDesc gDispatch;
 
+// Compiled twice: classic layout (default) and, with -DCYFOLD_PARALLEL_LAYOUT, as the parallel-layout
+// shader (DecodeParallelStructured.slang): 128 threads, inner Fast / Balanced payloads decoded by the
+// parallel LZ engine, scratch slots sized from the push constants. The inverse filters are identical.
+#if defined(CYFOLD_PARALLEL_LAYOUT)
+#include "ParallelLzEngine.slang"
+static const uint kGroupThreads = kThreads;
+#define CYFOLD_GROUP_THREADS 128
+#define CYFOLD_FRAME_VERSION 2u
+#else
+static const uint kGroupThreads = 32u;
+#define CYFOLD_GROUP_THREADS 32
+#define CYFOLD_FRAME_VERSION 1u
+#endif
+
+// gScratch -> gOutput word copy by the whole workgroup.
+void copyStageToOutput(uint srcBase, uint dstBase, uint byteCount, uint tid) {
+    uint wordCount = (byteCount + 3u) >> 2u;
+    for (uint w = tid; w < wordCount; w += kGroupThreads) {
+        gOutput.Store(dstBase + w * 4u, gScratch.Load(srcBase + w * 4u));
+    }
+}
+
 // Parallel 32-lane ByteUnshuffle: srcBuf[srcBase..] -> dstBuf[dstBase..]. Uniform control flow required.
 void parallelByteUnshuffle(
     RWByteAddressBuffer srcBuf,
@@ -24,7 +46,7 @@ void parallelByteUnshuffle(
     uint aligned = count * stride;
     uint wordCount = (byteSize + 3u) >> 2u;
 
-    for (uint w = tid; w < wordCount; w += 32u) {
+    for (uint w = tid; w < wordCount; w += kGroupThreads) {
         uint outWord = 0u;
         uint baseByte = w * 4u;
         for (uint k = 0u; k < 4u; ++k) {
@@ -199,8 +221,12 @@ void decodeDeltaZigZagLane0(
 }
 
 [shader("compute")]
-[numthreads(32, 1, 1)]
+[numthreads(CYFOLD_GROUP_THREADS, 1, 1)]
+#if defined(CYFOLD_PARALLEL_LAYOUT)
+void csDecodeParallelStructured(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadID) {
+#else
 void csDecodeStructured(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadID) {
+#endif
     uint tid = localId.x;
     uint errCount = 0u;
     uint errStride = 0u;
@@ -211,7 +237,7 @@ void csDecodeStructured(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThre
 
     uint err = cyfold::checkDirectoryEntry(
         gDispatch, cyfold::bufferBytes(gCompressed), cyfold::bufferBytesRW(gOutput), blockIdx);
-    if (err == 0u) err = cyfold::checkFrameVersion(gCompressed, gDispatch.frameByteSize, 1u);
+    if (err == 0u) err = cyfold::checkFrameVersion(gCompressed, gDispatch.frameByteSize, CYFOLD_FRAME_VERSION);
     if (err != 0u) {
         if (tid == 0u) gErrorFlags[blockIdx] = err;
         return;
@@ -220,14 +246,27 @@ void csDecodeStructured(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThre
     cyfold::gpu::BlockDesc desc =
         cyfold::loadBlockDesc(gCompressed, gDispatch.directoryOffset, blockIdx);
     uint mode = cyfold::readBlockMode(desc);
+#if defined(CYFOLD_PARALLEL_LAYOUT)
+    if (!cyfold::shaderOwnsMode(cyfold::kShaderIdParallelStructured, mode)) return; // routed to another shader
+    err = validateParallelBlockRanges(gDispatch, desc);
+    uint scratchBase = 0u;
+    uint slotBytes = 0u;
+    if (err == 0u) {
+        err = resolveParallelScratch(groupId.x, gDispatch.scratchStrideBytes, cyfold::bufferBytesRW(gScratch),
+                                     scratchBase, slotBytes);
+    }
+    uint stage = scratchBase + 4u * slotBytes;
+#else
     if (!cyfold::shaderOwnsMode(cyfold::kShaderIdStructured, mode)) return; // routed to another shader
-
     err = cyfold::validateBlockRanges(gDispatch, desc);
     uint scratchBase = 0u;
     if (err == 0u) {
         err = cyfold::resolveScratchBase(
             groupId.x, gDispatch.scratchStrideBytes, cyfold::bufferBytesRW(gScratch), scratchBase);
     }
+    uint slotBytes = cyfold::kScratchSlotBytes;
+    uint stage = scratchBase + cyfold::kScratchSlotStage;
+#endif
     if (err != 0u) {
         if (tid == 0u) gErrorFlags[blockIdx] = err;
         return;
@@ -253,8 +292,8 @@ void csDecodeStructured(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThre
     bool validStride = (stride == 2u || stride == 4u || stride == 8u || stride == 16u);
     if ((filterMask & ~0x07u) != 0u || !validStride) {
         err = 412u;
-    } else if (filteredSize > cyfold::kMaxFilteredBytes) {
-        err = 413u; // also bounds every scratch slot access below (slot size == kMaxFilteredBytes)
+    } else if (filteredSize > slotBytes) {
+        err = 413u; // also bounds every scratch slot access below (classic: slotBytes == kMaxFilteredBytes)
     } else if ((filterMask & cyfold::gpu::kStructuredFilterBitPackRle) == 0u && filteredSize != outSize) {
         err = 414u;
     } else if (innerMode == cyfold::gpu::kBlockModeStoredRaw && innerSize != filteredSize) {
@@ -270,7 +309,16 @@ void csDecodeStructured(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThre
 
     // Step 1: inner decode into the scratch staging slot (never into gOutput: filteredSize may exceed
     // uncompressedSize when BitPackRle expanded the data).
-    uint stage = scratchBase + cyfold::kScratchSlotStage;
+#if defined(CYFOLD_PARALLEL_LAYOUT)
+    if (innerMode == cyfold::gpu::kBlockModeStoredRaw) {
+        copyRawCompressedToDst(true, innerOff, stage, filteredSize, tid);
+        workgroupStorageBarrier();
+    } else if (innerMode == cyfold::gpu::kBlockModeFast) {
+        err = decodeParallelFastPayload(innerOff, innerSize, true, stage, filteredSize, tid);
+    } else {
+        err = decodeParallelBalancedPayload(innerOff, innerSize, scratchBase, slotBytes, true, stage, filteredSize, tid);
+    }
+#else
     if (innerMode == cyfold::gpu::kBlockModeStoredRaw) {
         cyfold::copyRawFromCompressed(gCompressed, innerOff, gScratch, stage, filteredSize, tid);
         cyfold::syncStorage();
@@ -284,6 +332,7 @@ void csDecodeStructured(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThre
         err = cyfold::decodeBalancedPayload(
             gCompressed, innerOff, innerSize, gScratch, scratchBase, gScratch, stage, filteredSize, tid);
     }
+#endif
     if (err != 0u) {
         if (tid == 0u) gErrorFlags[blockIdx] = err;
         return;
@@ -291,7 +340,7 @@ void csDecodeStructured(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThre
 
     // Inverse filters ping-pong between the staging slot and slot 0 (rANS slots are free now).
     uint curOff = stage;
-    uint altOff = scratchBase + cyfold::kScratchSlotLit;
+    uint altOff = scratchBase; // slot 0 (classic: kScratchSlotLit == 0)
     uint curSize = filteredSize;
 
     // Inverse Step A: ByteUnshuffle
@@ -326,7 +375,7 @@ void csDecodeStructured(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThre
             decodeDeltaZigZagLane0(gScratch, curOff, gOutput, dstBase, outSize, stride);
         }
     } else {
-        cyfold::copyWordsRW(gScratch, curOff, gOutput, dstBase, outSize, tid);
+        copyStageToOutput(curOff, dstBase, outSize, tid);
     }
 
     if (tid == 0u) gErrorFlags[blockIdx] = 0u;

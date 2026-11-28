@@ -106,17 +106,43 @@ inline constexpr uint32_t kMaxBlockSize = 65536u;
            blockSize == kDefaultBlockSize;
 }
 
-// Format v2 (docs/FormatV2.md) additionally allows 128 KiB and 256 KiB blocks.
-inline constexpr uint32_t kFormatV2BlockSize128K = 131072u;
-inline constexpr uint32_t kFormatV2MaxBlockSize = 262144u;
+// Block payload layout of a .cyfold frame. The value is the container version byte (magic1 bits 24..31).
+//  * Classic : the original layout (default). Each LZ block is one sequential stream; blocks <= 64 KiB.
+//  * Parallel: every profile uses LZ streams whose tokens can be parsed with prefix sums, so the GPU
+//              decodes each block with a whole workgroup (docs/ParallelLayout.md); blocks up to
+//              256 KiB with a whole-block LZ window (24-bit offsets).
+enum class FrameLayout : uint8_t {
+    Classic = 1,
+    Parallel = 2
+};
 
-[[nodiscard]] constexpr bool isValidBlockSizeForVersion(uint32_t blockSize, uint32_t formatVersion) noexcept {
-    if (formatVersion == 1u) {
+[[nodiscard]] constexpr std::string_view frameLayoutName(FrameLayout layout) noexcept {
+    switch (layout) {
+        case FrameLayout::Classic: return "Classic";
+        case FrameLayout::Parallel: return "Parallel";
+    }
+    return "Unknown";
+}
+
+// The parallel layout additionally allows 128 KiB and 256 KiB blocks.
+inline constexpr uint32_t kParallelLayoutBlockSize128K = 131072u;
+inline constexpr uint32_t kParallelLayoutMaxBlockSize = 262144u;
+
+[[nodiscard]] constexpr bool isValidFrameLayout(FrameLayout layout) noexcept {
+    return layout == FrameLayout::Classic || layout == FrameLayout::Parallel;
+}
+
+[[nodiscard]] constexpr uint32_t maxBlockSizeForLayout(FrameLayout layout) noexcept {
+    return layout == FrameLayout::Parallel ? kParallelLayoutMaxBlockSize : kMaxBlockSize;
+}
+
+[[nodiscard]] constexpr bool isValidBlockSizeForLayout(uint32_t blockSize, FrameLayout layout) noexcept {
+    if (layout == FrameLayout::Classic) {
         return isValidBlockSize(blockSize);
     }
-    if (formatVersion == 2u) {
-        return isValidBlockSize(blockSize) || blockSize == kFormatV2BlockSize128K ||
-               blockSize == kFormatV2MaxBlockSize;
+    if (layout == FrameLayout::Parallel) {
+        return isValidBlockSize(blockSize) || blockSize == kParallelLayoutBlockSize128K ||
+               blockSize == kParallelLayoutMaxBlockSize;
     }
     return false;
 }
@@ -126,10 +152,10 @@ class IJobSystem;
 struct CompressOptions {
     Profile profile = Profile::Fast;
     uint8_t level = 5; // 1..9
-    uint32_t blockSize = kDefaultBlockSize; // 16384, 32768, or 65536 (format v2: also 131072, 262144)
-    // .cyfold container version to write. 1 = every profile (default). 2 = prototype: Profile::Fast only,
-    // FastV2 payloads decodable in parallel inside a block on the GPU, blocks up to 256 KiB.
-    uint8_t formatVersion = 1;
+    uint32_t blockSize = kDefaultBlockSize; // 16384, 32768, or 65536 (parallel layout: also 131072, 262144)
+    // Payload layout to write (every profile supports both). Parallel decodes several times faster on
+    // the GPU per block and allows 256 KiB blocks; Classic is the default and the most compact on CPU.
+    FrameLayout frameLayout = FrameLayout::Classic;
     bool writeFrameChecksum = true;
     bool writeBlockChecksums = true;
     bool forceStoredRaw = false;

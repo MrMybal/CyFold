@@ -65,7 +65,7 @@ Result<GpuDispatchPlan> buildGpuDispatchPlanFromInfo(
                 ErrorCode::CorruptedHeader,
                 "GPU decode requires 4-byte aligned block output offsets (non-final blocks must be blockSize)");
         }
-        const GpuDecodeShader shader = gpuDecodeShaderForBlock(info.formatVersion, b.blockCodecMode & 0xFFu);
+        const GpuDecodeShader shader = gpuDecodeShaderForBlock(info.layout, b.blockCodecMode & 0xFFu);
         ShaderBlockRange& r = ranges[static_cast<size_t>(shader)];
         r.first = std::min(r.first, i);
         r.last = std::max(r.last, i);
@@ -73,9 +73,13 @@ Result<GpuDispatchPlan> buildGpuDispatchPlanFromInfo(
     }
 
     const uint32_t maxGroups = std::max(1u, options.maxGroupsPerDispatch);
-    uint64_t scratchGroups64 = options.maxScratchBytesPerDispatch / kGpuScratchBytesPerBlock;
+    if (!isValidBlockSizeForLayout(info.blockSize, info.layout)) {
+        return Status::error(ErrorCode::CorruptedHeader, "Invalid blockSize for the frame layout");
+    }
+    const uint32_t scratchStride = gpuScratchBytesPerBlock(info.layout, info.blockSize);
+    uint64_t scratchGroups64 = options.maxScratchBytesPerDispatch / scratchStride;
     // Keep (groupId.x + 1) * stride and the scratch buffer size inside 32-bit shader arithmetic.
-    scratchGroups64 = std::min<uint64_t>(scratchGroups64, kGpuMaxAddressableBytes / kGpuScratchBytesPerBlock);
+    scratchGroups64 = std::min<uint64_t>(scratchGroups64, kGpuMaxAddressableBytes / scratchStride);
     scratchGroups64 = std::min<uint64_t>(scratchGroups64, maxGroups);
     const uint32_t scratchGroups = static_cast<uint32_t>(scratchGroups64);
 
@@ -87,6 +91,7 @@ Result<GpuDispatchPlan> buildGpuDispatchPlanFromInfo(
     plan.requiredOutputBytes = alignUp4U64(std::max<uint64_t>(4ULL, info.uncompressedSize));
     plan.requiredErrorFlagBytes = static_cast<uint64_t>(std::max(1u, info.blockCount)) * sizeof(uint32_t);
     plan.requiredScratchBytes = 16ULL;
+    plan.scratchStrideBytes = scratchStride;
 
     uint32_t primaryCount = 0u;
     for (uint32_t s = 0u; s < kGpuDecodeShaderCount; ++s) {
@@ -121,12 +126,12 @@ Result<GpuDispatchPlan> buildGpuDispatchPlanFromInfo(
             d.pushConstants.frameByteSize = static_cast<uint32_t>(compressedFrame.size());
             d.pushConstants.outputByteSize = static_cast<uint32_t>(info.uncompressedSize);
             d.pushConstants.directoryOffset = info.directoryOffset;
-            d.pushConstants.scratchStrideBytes = usesScratch ? kGpuScratchBytesPerBlock : 0u;
+            d.pushConstants.scratchStrideBytes = usesScratch ? scratchStride : 0u;
             d.pushConstants.flags = info.flags;
             d.pushConstants.reserved = 0u;
             if (usesScratch) {
                 plan.requiredScratchBytes = std::max<uint64_t>(
-                    plan.requiredScratchBytes, static_cast<uint64_t>(groups) * kGpuScratchBytesPerBlock);
+                    plan.requiredScratchBytes, static_cast<uint64_t>(groups) * scratchStride);
             }
             plan.dispatches.push_back(d);
         }

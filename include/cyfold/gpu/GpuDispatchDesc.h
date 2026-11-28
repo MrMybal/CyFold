@@ -18,10 +18,15 @@ enum class GpuDecodeShader : uint8_t {
     DecodeRans32 = 1,
     DecodeStructured = 2,
     DecodeTexture = 3,
-    DecodeFastV2 = 4 // format v2 frames (StoredRaw + FastV2 blocks), intra-block parallel LZ
+    // Parallel-layout frames (FrameLayout::Parallel): one 128-thread workgroup decodes each block
+    // with intra-block parallel LZ (docs/ParallelLayout.md).
+    DecodeParallelFast = 4, // StoredRaw + Fast
+    DecodeParallelBalanced = 5,
+    DecodeParallelStructured = 6,
+    DecodeParallelTexture = 7
 };
 
-inline constexpr uint32_t kGpuDecodeShaderCount = 5u;
+inline constexpr uint32_t kGpuDecodeShaderCount = 8u;
 
 [[nodiscard]] constexpr std::string_view gpuDecodeShaderName(GpuDecodeShader shader) noexcept {
     switch (shader) {
@@ -29,7 +34,10 @@ inline constexpr uint32_t kGpuDecodeShaderCount = 5u;
         case GpuDecodeShader::DecodeRans32: return "DecodeRans32";
         case GpuDecodeShader::DecodeStructured: return "DecodeStructured";
         case GpuDecodeShader::DecodeTexture: return "DecodeTexture";
-        case GpuDecodeShader::DecodeFastV2: return "DecodeFastV2";
+        case GpuDecodeShader::DecodeParallelFast: return "DecodeParallelFast";
+        case GpuDecodeShader::DecodeParallelBalanced: return "DecodeParallelBalanced";
+        case GpuDecodeShader::DecodeParallelStructured: return "DecodeParallelStructured";
+        case GpuDecodeShader::DecodeParallelTexture: return "DecodeParallelTexture";
     }
     return "Unknown";
 }
@@ -40,7 +48,10 @@ inline constexpr uint32_t kGpuDecodeShaderCount = 5u;
         case GpuDecodeShader::DecodeRans32: return "csDecodeRans32";
         case GpuDecodeShader::DecodeStructured: return "csDecodeStructured";
         case GpuDecodeShader::DecodeTexture: return "csDecodeTexture";
-        case GpuDecodeShader::DecodeFastV2: return "csDecodeFastV2";
+        case GpuDecodeShader::DecodeParallelFast: return "csDecodeParallelFast";
+        case GpuDecodeShader::DecodeParallelBalanced: return "csDecodeParallelBalanced";
+        case GpuDecodeShader::DecodeParallelStructured: return "csDecodeParallelStructured";
+        case GpuDecodeShader::DecodeParallelTexture: return "csDecodeParallelTexture";
     }
     return "";
 }
@@ -51,7 +62,25 @@ inline constexpr uint32_t kGpuDecodeShaderCount = 5u;
         case GpuDecodeShader::DecodeRans32: return "cyfold/DecodeRans32.slang";
         case GpuDecodeShader::DecodeStructured: return "cyfold/DecodeStructured.slang";
         case GpuDecodeShader::DecodeTexture: return "cyfold/DecodeTexture.slang";
-        case GpuDecodeShader::DecodeFastV2: return "cyfold/DecodeFastV2.slang";
+        case GpuDecodeShader::DecodeParallelFast: return "cyfold/DecodeParallelFast.slang";
+        case GpuDecodeShader::DecodeParallelBalanced: return "cyfold/DecodeParallelBalanced.slang";
+        case GpuDecodeShader::DecodeParallelStructured: return "cyfold/DecodeParallelStructured.slang";
+        case GpuDecodeShader::DecodeParallelTexture: return "cyfold/DecodeParallelTexture.slang";
+    }
+    return "";
+}
+
+// Compiled SPIR-V file name of a shader (<file stem>.cs.spv).
+[[nodiscard]] constexpr std::string_view gpuDecodeShaderSpvFile(GpuDecodeShader shader) noexcept {
+    switch (shader) {
+        case GpuDecodeShader::DecodeFast: return "DecodeFast.cs.spv";
+        case GpuDecodeShader::DecodeRans32: return "DecodeRans32.cs.spv";
+        case GpuDecodeShader::DecodeStructured: return "DecodeStructured.cs.spv";
+        case GpuDecodeShader::DecodeTexture: return "DecodeTexture.cs.spv";
+        case GpuDecodeShader::DecodeParallelFast: return "DecodeParallelFast.cs.spv";
+        case GpuDecodeShader::DecodeParallelBalanced: return "DecodeParallelBalanced.cs.spv";
+        case GpuDecodeShader::DecodeParallelStructured: return "DecodeParallelStructured.cs.spv";
+        case GpuDecodeShader::DecodeParallelTexture: return "DecodeParallelTexture.cs.spv";
     }
     return "";
 }
@@ -80,13 +109,32 @@ inline constexpr uint64_t kGpuDefaultMaxScratchBytesPerDispatch = 1ULL << 27u; /
     }
 }
 
-// Version-aware routing: every block of a format v2 frame goes to DecodeFastV2.
-[[nodiscard]] constexpr GpuDecodeShader gpuDecodeShaderForBlock(uint32_t formatVersion, uint32_t mode) noexcept {
-    return formatVersion == 2u ? GpuDecodeShader::DecodeFastV2 : gpuDecodeShaderForBlockMode(mode);
+// Layout-aware routing: parallel-layout frames use the DecodeParallel* shaders.
+[[nodiscard]] constexpr GpuDecodeShader gpuDecodeShaderForBlock(FrameLayout layout, uint32_t mode) noexcept {
+    if (layout != FrameLayout::Parallel) {
+        return gpuDecodeShaderForBlockMode(mode);
+    }
+    switch (mode) {
+        case gpu::kBlockModeBalanced: return GpuDecodeShader::DecodeParallelBalanced;
+        case gpu::kBlockModeStructured: return GpuDecodeShader::DecodeParallelStructured;
+        case gpu::kBlockModeTexture: return GpuDecodeShader::DecodeParallelTexture;
+        default: return GpuDecodeShader::DecodeParallelFast; // StoredRaw, Fast
+    }
 }
 
 [[nodiscard]] constexpr bool gpuDecodeShaderUsesScratch(GpuDecodeShader shader) noexcept {
-    return shader != GpuDecodeShader::DecodeFast && shader != GpuDecodeShader::DecodeFastV2;
+    return shader != GpuDecodeShader::DecodeFast && shader != GpuDecodeShader::DecodeParallelFast;
+}
+
+// Per-workgroup scratch of the parallel-layout shaders: 5 slots of (blockSize + 4096) bytes (frames
+// with 64 KiB blocks use exactly the classic 348160 B). The shaders take slot size = stride / 5 from
+// the push constants and bound every scratch access by it.
+[[nodiscard]] constexpr uint32_t gpuParallelScratchBytesPerBlock(uint32_t blockSize) noexcept {
+    return 5u * (blockSize + 4096u);
+}
+
+[[nodiscard]] constexpr uint32_t gpuScratchBytesPerBlock(FrameLayout layout, uint32_t blockSize) noexcept {
+    return layout == FrameLayout::Parallel ? gpuParallelScratchBytesPerBlock(blockSize) : kGpuScratchBytesPerBlock;
 }
 
 // Device / budget limits used to split the work into several dispatches.
@@ -121,6 +169,7 @@ struct GpuDispatchPlan {
     uint64_t requiredInputBytes = 0ULL;     // aligned to 4B
     uint64_t requiredOutputBytes = 0ULL;    // aligned to 4B
     uint64_t requiredScratchBytes = 0ULL;   // largest scratch-using dispatch (groups * stride), >= 16
+    uint32_t scratchStrideBytes = 0u;      // per-workgroup scratch stride (gpuScratchBytesPerBlock)
     uint64_t requiredErrorFlagBytes = 0ULL; // blockCount * sizeof(uint32_t)
     uint64_t exactUncompressedBytes = 0ULL;
     uint32_t groupCountX = 0u;

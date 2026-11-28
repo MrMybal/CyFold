@@ -19,15 +19,17 @@ namespace cyfold::gpu {
 
 namespace {
 
-// Largest groupshared footprint of the decode shaders: the v1 rANS shaders need
-// (1024 + 256 + 4096 + 3 * 32 + 1) * 4 = 21892 B; DecodeFastV2 needs 4 x 512 token records + chunk
-// preload + 1024 pointer-jumping halves + scan / flags / carry = 15536 B. Both fit the 32 KiB minimum.
-constexpr uint32_t kRequiredSharedMemoryBytesV1 = (1024u + 256u + 4096u + 3u * 32u + 1u) * 4u;
-constexpr uint32_t kRequiredSharedMemoryBytesV2 =
-    ((4u * 512u + 1u) + (128u + 2u) + (256u + 2u) + (384u + 2u) + 32u + 1u + 2u + 1024u + 2u) * 4u;
+// Largest groupshared footprint of the decode shaders: the classic rANS shaders need
+// (1024 + 256 + 4096 + 3 * 32 + 1) * 4 = 21892 B; the parallel-layout shaders (ParallelLzEngine.slang)
+// need token records + chunk preload + scans + pointer-jumping entries + rANS tables = 21432 B.
+// Both fit the 32 KiB Vulkan 1.3 minimum.
+constexpr uint32_t kRequiredSharedMemoryBytesClassic = (1024u + 256u + 4096u + 3u * 32u + 1u) * 4u;
+constexpr uint32_t kRequiredSharedMemoryBytesParallel =
+    ((4u * 512u + 1u) + (128u + 2u) + (256u + 2u) + (384u + 2u) + 32u + 96u + 1u + 2u + 1024u + 2u +
+     (1024u + 256u + 3u * 32u + 1u) + 1u) * 4u;
 constexpr uint32_t kRequiredSharedMemoryBytes =
-    kRequiredSharedMemoryBytesV1 > kRequiredSharedMemoryBytesV2 ? kRequiredSharedMemoryBytesV1
-                                                                : kRequiredSharedMemoryBytesV2;
+    kRequiredSharedMemoryBytesClassic > kRequiredSharedMemoryBytesParallel ? kRequiredSharedMemoryBytesClassic
+                                                                : kRequiredSharedMemoryBytesParallel;
 constexpr uint64_t kDefaultScratchBytesPerDispatch = 256ULL * 1024ULL * 1024ULL;
 
 struct BufferAlloc {
@@ -706,22 +708,11 @@ Status VulkanRunner::initialize(const VulkanRunnerConfig& config) {
     }
 
     const std::filesystem::path spvDir(config.shaderSpvDir);
-    struct ShaderSpec {
-        GpuDecodeShader id;
-        const char* file;
-        const char* entry;
-    };
-    const ShaderSpec specs[kGpuDecodeShaderCount] = {
-        {GpuDecodeShader::DecodeFast, "DecodeFast.cs.spv", "csDecodeFast"},
-        {GpuDecodeShader::DecodeRans32, "DecodeRans32.cs.spv", "csDecodeRans32"},
-        {GpuDecodeShader::DecodeStructured, "DecodeStructured.cs.spv", "csDecodeStructured"},
-        {GpuDecodeShader::DecodeTexture, "DecodeTexture.cs.spv", "csDecodeTexture"},
-        {GpuDecodeShader::DecodeFastV2, "DecodeFastV2.cs.spv", "csDecodeFastV2"},
-    };
-
-    for (const auto& s : specs) {
+    for (uint32_t i = 0u; i < kGpuDecodeShaderCount; ++i) {
+        const auto id = static_cast<GpuDecodeShader>(i);
         Status st = impl_->createComputePipeline(
-            spvDir / s.file, s.entry, impl_->pipelines[static_cast<size_t>(s.id)]);
+            spvDir / std::string(gpuDecodeShaderSpvFile(id)), std::string(gpuDecodeShaderEntryPoint(id)).c_str(),
+            impl_->pipelines[i]);
         if (!st.isOk()) {
             shutdown();
             return st;

@@ -52,8 +52,10 @@ void preconditionTextureRdo(
     std::vector<uint8_t>& outPayload,
     uint8_t& outFormatId);
 
+// The inner Fast / Balanced payload follows `layout` (the frame's layout); options.frameLayout on encode.
 [[nodiscard]] Status decodeTextureBlock(
     std::span<const uint8_t> payload,
-    std::span<uint8_t> output);
+    std::span<uint8_t> output,
+    FrameLayout layout = FrameLayout::Classic);
 
 } // namespace cyfold

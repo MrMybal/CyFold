@@ -90,8 +90,25 @@ struct RepState {
     uint32_t r[3] = {1u, 4u, 8u};
 };
 
+// LZ window / extension parameters of a layout.
+//  * classic : 64 KiB window, 16-bit extensions (litLen 255 + u16, matchLen 258 + u16, offset u16);
+//  * parallel: whole-block window up to 2^24 - 1, 24-bit extensions (same codes, u24 payloads).
+struct LzWindow {
+    uint32_t maxOffset = 65535u;
+    uint32_t hashBits = 14u;
+    bool wide = false;
+};
+
+inline void appendExtra(std::vector<uint8_t>& extraBytes, uint32_t v, bool wide) {
+    extraBytes.push_back(static_cast<uint8_t>(v & 0xFFu));
+    extraBytes.push_back(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+    if (wide) {
+        extraBytes.push_back(static_cast<uint8_t>((v >> 16u) & 0xFFu));
+    }
+}
+
 // Returns offsetCode in [0..255] and updates rep state identically to decoder.
-uint8_t encodeOffsetWithRep(uint32_t offset, RepState& rep, std::vector<uint8_t>& extraBytes) {
+uint8_t encodeOffsetWithRep(uint32_t offset, RepState& rep, std::vector<uint8_t>& extraBytes, bool wide) {
     if (offset == rep.r[0]) {
         return 0u;
     }
@@ -119,8 +136,7 @@ uint8_t encodeOffsetWithRep(uint32_t offset, RepState& rep, std::vector<uint8_t>
         extraBytes.push_back(static_cast<uint8_t>(adj & 0xFFu));
         return static_cast<uint8_t>(195u + (adj >> 8u)); // 195..254
     }
-    extraBytes.push_back(static_cast<uint8_t>(offset & 0xFFu));
-    extraBytes.push_back(static_cast<uint8_t>((offset >> 8u) & 0xFFu));
+    appendExtra(extraBytes, offset, wide);
     return 255u;
 }
 
@@ -160,6 +176,8 @@ struct EntropyCostModel {
     std::array<uint32_t, 256> matchLenCost{};
     std::array<uint32_t, 256> offsetCodeCost{};
 
+    uint32_t wideExtraBits = 16u; // extension payload bits (24 in the parallel layout)
+
     void initStatic() noexcept {
         litCost.fill(7u * 256u);
         for (uint32_t i = 0u; i < 256u; ++i) {
@@ -174,7 +192,7 @@ struct EntropyCostModel {
             } else if (i <= 254u) {
                 offsetCodeCost[i] = 15u * 256u; // 7 bits code + 8 bits extra
             } else {
-                offsetCodeCost[i] = 23u * 256u; // 7 bits code + 16 bits extra
+                offsetCodeCost[i] = (7u + wideExtraBits) * 256u; // 7 bits code + 16 (24) bits extra
             }
         }
     }
@@ -212,12 +230,12 @@ struct EntropyCostModel {
         for (uint32_t i = 195u; i <= 254u; ++i) {
             offsetCodeCost[i] += 8u * 256u;
         }
-        offsetCodeCost[255] += 16u * 256u;
+        offsetCodeCost[255] += wideExtraBits * 256u;
     }
 
     [[nodiscard]] uint32_t matchCost(uint32_t len, uint32_t off, const RepState& rep) const noexcept {
         const uint8_t mlCode = static_cast<uint8_t>(std::min<uint32_t>(len - 3u, 255u));
-        const uint32_t mlExtra = (mlCode == 255u) ? (16u * 256u) : 0u;
+        const uint32_t mlExtra = (mlCode == 255u) ? (wideExtraBits * 256u) : 0u;
         const uint8_t oc = classifyOffsetCode(off, rep);
         // Amortized litLenCode == 0 cost included lightly
         return matchLenCost[mlCode] + mlExtra + offsetCodeCost[oc] + (litLenCost[0] >> 1u);
@@ -234,7 +252,8 @@ void buildSequencesToStreams(
     std::vector<uint8_t>& matchLenCodes,
     std::vector<uint8_t>& offsetCodes,
     std::vector<uint8_t>& extraBytes,
-    uint32_t& outTrailingLitLen) {
+    uint32_t& outTrailingLitLen,
+    bool wide) {
     literals.clear();
     litLenCodes.clear();
     matchLenCodes.clear();
@@ -255,9 +274,7 @@ void buildSequencesToStreams(
             litLenCodes.push_back(static_cast<uint8_t>(s.litLen));
         } else {
             litLenCodes.push_back(255u);
-            const uint32_t rem = s.litLen - 255u;
-            extraBytes.push_back(static_cast<uint8_t>(rem & 0xFFu));
-            extraBytes.push_back(static_cast<uint8_t>((rem >> 8u) & 0xFFu));
+            appendExtra(extraBytes, s.litLen - 255u, wide);
         }
 
         const uint32_t mlAdj = s.matchLen - 3u;
@@ -265,12 +282,10 @@ void buildSequencesToStreams(
             matchLenCodes.push_back(static_cast<uint8_t>(mlAdj));
         } else {
             matchLenCodes.push_back(255u);
-            const uint32_t rem = mlAdj - 255u;
-            extraBytes.push_back(static_cast<uint8_t>(rem & 0xFFu));
-            extraBytes.push_back(static_cast<uint8_t>((rem >> 8u) & 0xFFu));
+            appendExtra(extraBytes, mlAdj - 255u, wide);
         }
 
-        offsetCodes.push_back(encodeOffsetWithRep(s.offset, rep, extraBytes));
+        offsetCodes.push_back(encodeOffsetWithRep(s.offset, rep, extraBytes, wide));
     }
 
     outTrailingLitLen = n - trailingLitStart;
@@ -283,13 +298,15 @@ void parseFastHash(
     const uint8_t* src,
     uint32_t n,
     uint8_t level,
+    const LzWindow& win,
     std::vector<Sequence>& seqs,
     uint32_t& outAnchor) {
-    constexpr uint32_t kHashBits = 14u;
-    constexpr uint32_t kHashSize = 1u << kHashBits;
-    constexpr uint16_t kInvalid = 0xFFFFu;
+    const uint32_t kHashBits = win.hashBits;
+    const uint32_t kHashSize = 1u << kHashBits;
+    // Positions are < n - 3 <= 2^18: never equal to kInvalid (classic blocks: same parse as 16-bit slots).
+    constexpr uint32_t kInvalid = 0xFFFFFFFFu;
 
-    std::vector<uint16_t> head(kHashSize, kInvalid);
+    std::vector<uint32_t> head(kHashSize, kInvalid);
     RepState rep{};
 
     uint32_t anchor = 0u;
@@ -314,12 +331,12 @@ void parseFastHash(
         }
 
         const uint32_t h = hash3(src + pos, kHashBits);
-        const uint16_t cand = head[h];
-        head[h] = static_cast<uint16_t>(pos);
+        const uint32_t cand = head[h];
+        head[h] = pos;
 
         if (cand != kInvalid && cand < pos) {
-            const uint32_t off = pos - static_cast<uint32_t>(cand);
-            if (off <= 65535u) {
+            const uint32_t off = pos - cand;
+            if (off <= win.maxOffset) {
                 const uint32_t len = matchLength(src, pos, cand, n);
                 const uint32_t minUseful = (off > 192u) ? 4u : 3u;
                 if (len >= minUseful && len > bestLen + (bestOff == rep.r[0] ? 1u : 0u)) {
@@ -342,7 +359,7 @@ void parseFastHash(
             const uint32_t endU = std::min<uint32_t>(nextPos, limit);
             const uint32_t stepU = (level >= 3u) ? 1u : 2u;
             for (uint32_t u = pos + 1u; u < endU; u += stepU) {
-                head[hash3(src + u, kHashBits)] = static_cast<uint16_t>(u);
+                head[hash3(src + u, kHashBits)] = u;
             }
         }
         pos = nextPos;
@@ -353,22 +370,22 @@ void parseFastHash(
 }
 
 struct HashChain {
-    static constexpr uint32_t kHashBits = 14u;
-    static constexpr uint32_t kHashSize = 1u << kHashBits;
-    static constexpr uint16_t kInvalid = 0xFFFFu;
+    static constexpr uint32_t kInvalid = 0xFFFFFFFFu;
 
-    std::vector<uint16_t> head;
-    std::vector<uint16_t> prev;
+    uint32_t hashBits = 14u;
+    std::vector<uint32_t> head;
+    std::vector<uint32_t> prev;
 
-    void init(uint32_t n) {
-        head.assign(kHashSize, kInvalid);
+    void init(uint32_t n, uint32_t bits) {
+        hashBits = bits;
+        head.assign(size_t{1u} << bits, kInvalid);
         prev.assign(n, kInvalid);
     }
 
     void insert(const uint8_t* src, uint32_t pos) noexcept {
-        const uint32_t h = hash3(src + pos, kHashBits);
+        const uint32_t h = hash3(src + pos, hashBits);
         prev[pos] = head[h];
-        head[h] = static_cast<uint16_t>(pos);
+        head[h] = pos;
     }
 };
 
@@ -376,10 +393,11 @@ void parseLazyHashChain(
     const uint8_t* src,
     uint32_t n,
     uint8_t level,
+    const LzWindow& win,
     std::vector<Sequence>& seqs,
     uint32_t& outAnchor) {
     HashChain chain;
-    chain.init(n);
+    chain.init(n, win.hashBits);
 
     const uint32_t maxDepth = (level <= 4u) ? 8u : (level == 5u ? 20u : 48u);
     RepState rep{};
@@ -403,8 +421,10 @@ void parseLazyHashChain(
                 bits -= 10;
             } else if (off <= 15552u) {
                 bits -= 17;
-            } else {
+            } else if (off <= 65535u) {
                 bits -= 25;
+            } else {
+                bits -= 33; // parallel layout only: 24-bit offset
             }
             return bits;
         };
@@ -424,12 +444,12 @@ void parseLazyHashChain(
             }
         }
 
-        uint16_t cand = chain.head[hash3(src + p, HashChain::kHashBits)];
+        uint32_t cand = chain.head[hash3(src + p, chain.hashBits)];
         uint32_t depth = 0u;
         while (cand != HashChain::kInvalid && depth < maxDepth) {
             if (cand < p) {
-                const uint32_t off = p - static_cast<uint32_t>(cand);
-                if (off <= 65535u) {
+                const uint32_t off = p - cand;
+                if (off <= win.maxOffset) {
                     const uint32_t len = matchLength(src, p, cand, n);
                     if (len >= 3u) {
                         const int32_t g = scoreMatch(len, off);
@@ -493,6 +513,7 @@ void parseOptimalDp(
     const uint8_t* src,
     uint32_t n,
     uint8_t level,
+    const LzWindow& win,
     std::vector<Sequence>& seqs,
     uint32_t& outAnchor) {
     if (n < 4u) {
@@ -502,21 +523,22 @@ void parseOptimalDp(
 
     // Estimate empirical entropy cost model via a fast Lazy pass for levels 8..9.
     EntropyCostModel model{};
+    model.wideExtraBits = win.wide ? 24u : 16u;
     if (level >= 8u) {
         std::vector<Sequence> seedSeqs;
         uint32_t seedAnchor = 0u;
-        parseLazyHashChain(src, n, 5u, seedSeqs, seedAnchor);
+        parseLazyHashChain(src, n, 5u, win, seedSeqs, seedAnchor);
 
         std::vector<uint8_t> sLits, sLL, sML, sOff, sExtra;
         uint32_t sTrail = 0u;
-        buildSequencesToStreams(src, n, seedSeqs, seedAnchor, sLits, sLL, sML, sOff, sExtra, sTrail);
+        buildSequencesToStreams(src, n, seedSeqs, seedAnchor, sLits, sLL, sML, sOff, sExtra, sTrail, win.wide);
         model.fitFromStreams(sLits, sLL, sML, sOff);
     } else {
         model.initStatic();
     }
 
     HashChain chain;
-    chain.init(n);
+    chain.init(n, win.hashBits);
 
     const uint32_t maxDepth = (level == 7u) ? 48u : (level == 8u ? 96u : 192u);
     const uint32_t limit = n - 3u;
@@ -591,13 +613,13 @@ void parseOptimalDp(
         }
 
         // 3. Walk hash chain for strictly improving lengths (and short-offset alternatives)
-        uint16_t cand = chain.head[hash3(src + pos, HashChain::kHashBits)];
+        uint32_t cand = chain.head[hash3(src + pos, chain.hashBits)];
         uint32_t depth = 0u;
         uint32_t longestChainLen = 2u;
         while (cand != HashChain::kInvalid && depth < maxDepth) {
             if (cand < pos) {
-                const uint32_t off = pos - static_cast<uint32_t>(cand);
-                if (off <= 65535u) {
+                const uint32_t off = pos - cand;
+                if (off <= win.maxOffset) {
                     const uint32_t len = matchLengthCapped(src, pos, cand, n, kOptScanCap);
                     if (len > longestChainLen) {
                         const uint32_t startL = std::max<uint32_t>(3u, longestChainLen + 1u);
@@ -664,14 +686,13 @@ void parseOptimalDp(
 
 } // namespace
 
-Status encodeBalancedBlock(
+namespace {
+
+Status encodeBalancedImpl(
     std::span<const uint8_t> input,
     uint8_t level,
+    const LzWindow& win,
     std::vector<uint8_t>& outPayload) {
-    if (input.size() > kMaxBlockSize) {
-        return Status::error(ErrorCode::InvalidArgument, "Balanced block input exceeds 64 KB");
-    }
-
     const uint32_t n = static_cast<uint32_t>(input.size());
     const uint8_t* const src = input.data();
 
@@ -680,11 +701,11 @@ Status encodeBalancedBlock(
     uint32_t anchor = 0u;
 
     if (level <= 3u) {
-        parseFastHash(src, n, level, seqs, anchor);
+        parseFastHash(src, n, level, win, seqs, anchor);
     } else if (level <= 6u) {
-        parseLazyHashChain(src, n, level, seqs, anchor);
+        parseLazyHashChain(src, n, level, win, seqs, anchor);
     } else {
-        parseOptimalDp(src, n, level, seqs, anchor);
+        parseOptimalDp(src, n, level, win, seqs, anchor);
     }
 
     std::vector<uint8_t> literals;
@@ -696,7 +717,7 @@ Status encodeBalancedBlock(
 
     buildSequencesToStreams(
         src, n, seqs, anchor,
-        literals, litLenCodes, matchLenCodes, offsetCodes, extraBytes, trailingLitLen);
+        literals, litLenCodes, matchLenCodes, offsetCodes, extraBytes, trailingLitLen, win.wide);
 
     std::vector<uint8_t> rLiterals, rLitLen, rMatchLen, rOffset;
     Status st = encodeRans32(literals, rLiterals);
@@ -742,7 +763,8 @@ Status encodeBalancedBlock(
     return Status::ok();
 }
 
-Status decodeBalancedBlock(
+template <bool kWide>
+Status decodeBalancedImpl(
     std::span<const uint8_t> payload,
     std::span<uint8_t> output) {
     if (payload.size() < sizeof(gpu::BalancedBlockHeader)) {
@@ -814,6 +836,15 @@ Status decodeBalancedBlock(
 
     const uint8_t* const extraPtr = base + offExtra;
     uint8_t* const out = output.data();
+    // Extension payload width: u16 (classic) or u24 (parallel layout).
+    constexpr size_t kExtW = kWide ? 3u : 2u;
+    auto readExtra = [](const uint8_t* p) -> uint32_t {
+        uint32_t v = static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8u);
+        if constexpr (kWide) {
+            v |= static_cast<uint32_t>(p[2]) << 16u;
+        }
+        return v;
+    };
 
     size_t outPos = 0u;
     size_t litCursor = 0u;
@@ -823,11 +854,11 @@ Status decodeBalancedBlock(
     for (uint32_t s = 0u; s < seqCount; ++s) {
         uint32_t litLen = litLenCodes[s];
         if (litLen == 255u) {
-            if (extraCursor + 2u > extraSize) {
+            if (extraCursor + kExtW > extraSize) {
                 return Status::error(ErrorCode::TruncatedInput, "Balanced extraBytes truncated on litLen");
             }
-            litLen = 255u + readLe16(extraPtr + extraCursor);
-            extraCursor += 2u;
+            litLen = 255u + readExtra(extraPtr + extraCursor);
+            extraCursor += kExtW;
         }
         if (litLen > litCount - litCursor || litLen > outCap - outPos) {
             return Status::error(ErrorCode::CorruptedStream, "Balanced literal run out of bounds");
@@ -841,11 +872,11 @@ Status decodeBalancedBlock(
 
         uint32_t matchLen = static_cast<uint32_t>(matchLenCodes[s]) + 3u;
         if (matchLenCodes[s] == 255u) {
-            if (extraCursor + 2u > extraSize) {
+            if (extraCursor + kExtW > extraSize) {
                 return Status::error(ErrorCode::TruncatedInput, "Balanced extraBytes truncated on matchLen");
             }
-            matchLen = 258u + readLe16(extraPtr + extraCursor);
-            extraCursor += 2u;
+            matchLen = 258u + readExtra(extraPtr + extraCursor);
+            extraCursor += kExtW;
         }
 
         const uint8_t oc = offsetCodes[s];
@@ -874,11 +905,11 @@ Status decodeBalancedBlock(
             rep.r[1] = rep.r[0];
             rep.r[0] = offset;
         } else {
-            if (extraCursor + 2u > extraSize) {
+            if (extraCursor + kExtW > extraSize) {
                 return Status::error(ErrorCode::TruncatedInput, "Balanced extraBytes truncated on long offset");
             }
-            offset = readLe16(extraPtr + extraCursor);
-            extraCursor += 2u;
+            offset = readExtra(extraPtr + extraCursor);
+            extraCursor += kExtW;
             rep.r[2] = rep.r[1];
             rep.r[1] = rep.r[0];
             rep.r[0] = offset;
@@ -909,6 +940,44 @@ Status decodeBalancedBlock(
     }
 
     return Status::ok();
+}
+
+} // namespace
+
+Status encodeBalancedBlock(
+    std::span<const uint8_t> input,
+    uint8_t level,
+    std::vector<uint8_t>& outPayload) {
+    if (input.size() > kMaxBlockSize) {
+        return Status::error(ErrorCode::InvalidArgument, "Balanced block input exceeds 64 KB");
+    }
+    return encodeBalancedImpl(input, level, LzWindow{}, outPayload);
+}
+
+Status encodeParallelBalancedBlock(
+    std::span<const uint8_t> input,
+    uint8_t level,
+    std::vector<uint8_t>& outPayload) {
+    if (input.size() > kParallelLayoutMaxBlockSize) {
+        return Status::error(ErrorCode::InvalidArgument, "Parallel Balanced block input exceeds 256 KiB");
+    }
+    LzWindow win{};
+    win.maxOffset = (1u << 24u) - 1u;
+    win.hashBits = input.size() > 65536u ? 16u : 14u;
+    win.wide = true;
+    return encodeBalancedImpl(input, level, win, outPayload);
+}
+
+Status decodeBalancedBlock(
+    std::span<const uint8_t> payload,
+    std::span<uint8_t> output) {
+    return decodeBalancedImpl<false>(payload, output);
+}
+
+Status decodeParallelBalancedBlock(
+    std::span<const uint8_t> payload,
+    std::span<uint8_t> output) {
+    return decodeBalancedImpl<true>(payload, output);
 }
 
 } // namespace cyfold

@@ -36,7 +36,11 @@ public static const uint kShaderIdFast = 0u;
 public static const uint kShaderIdRans32 = 1u;
 public static const uint kShaderIdStructured = 2u;
 public static const uint kShaderIdTexture = 3u;
-public static const uint kShaderIdFastV2 = 4u;               // format v2 frames: StoredRaw + FastV2
+// Parallel-layout frames (container version 2) use their own shaders (docs/ParallelLayout.md).
+public static const uint kShaderIdParallelFast = 4u;       // StoredRaw + Fast
+public static const uint kShaderIdParallelBalanced = 5u;
+public static const uint kShaderIdParallelStructured = 6u;
+public static const uint kShaderIdParallelTexture = 7u;
 
 // Block-mode routing: each block is decoded by exactly one shader (the host plans one or more
 // dispatches per shader). Workgroups whose block is owned by another shader exit without writing.
@@ -53,8 +57,17 @@ public bool shaderOwnsMode(uint shaderId, uint mode) {
     if (shaderId == kShaderIdTexture) {
         return mode == cyfold::gpu::kBlockModeTexture;
     }
-    if (shaderId == kShaderIdFastV2) {
+    if (shaderId == kShaderIdParallelFast) {
         return mode == cyfold::gpu::kBlockModeStoredRaw || mode == cyfold::gpu::kBlockModeFast;
+    }
+    if (shaderId == kShaderIdParallelBalanced) {
+        return mode == cyfold::gpu::kBlockModeBalanced;
+    }
+    if (shaderId == kShaderIdParallelStructured) {
+        return mode == cyfold::gpu::kBlockModeStructured;
+    }
+    if (shaderId == kShaderIdParallelTexture) {
+        return mode == cyfold::gpu::kBlockModeTexture;
     }
     return false;
 }

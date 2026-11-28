@@ -1,6 +1,7 @@
 #include "cyfold/codec/TextureCodec.h"
 
 #include "../core/Scratch.h"
+#include "LayoutCodecs.h"
 #include "LzCopy.h"
 
 #include <algorithm>
@@ -698,8 +699,8 @@ Status encodeTextureBlock(
     const CompressOptions& options,
     std::vector<uint8_t>& outPayload,
     uint8_t& outFormatId) {
-    if (input.size() > kMaxBlockSize) {
-        return Status::error(ErrorCode::InvalidArgument, "Texture block exceeds 64 KB");
+    if (input.size() > maxBlockSizeForLayout(options.frameLayout)) {
+        return Status::error(ErrorCode::InvalidArgument, "Texture block exceeds the layout's block size");
     }
 
     const TextureFormat fmt = options.textureFormat;
@@ -723,10 +724,10 @@ Status encodeTextureBlock(
     uint32_t innerMode = (options.level <= 2u) ? gpu::kBlockModeFast : gpu::kBlockModeBalanced;
 
     if (innerMode == gpu::kBlockModeFast) {
-        Status st = encodeFastBlock(splitBuf, options.level, innerPayload);
+        Status st = detail::encodeFastForLayout(options.frameLayout, splitBuf, options.level, innerPayload);
         if (!st.isOk()) return st;
     } else {
-        Status st = encodeBalancedBlock(splitBuf, options.level, innerPayload);
+        Status st = detail::encodeBalancedForLayout(options.frameLayout, splitBuf, options.level, innerPayload);
         if (!st.isOk()) return st;
     }
 
@@ -750,7 +751,11 @@ Status encodeTextureBlock(
 
 Status decodeTextureBlock(
     std::span<const uint8_t> payload,
-    std::span<uint8_t> output) {
+    std::span<uint8_t> output,
+    FrameLayout layout) {
+    if (!isValidFrameLayout(layout)) {
+        return Status::error(ErrorCode::UnsupportedVersion, "Unsupported .cyfold frame layout");
+    }
     if (payload.size() < sizeof(gpu::TextureBlockHeader)) {
         return Status::error(ErrorCode::TruncatedInput, "Texture block shorter than header");
     }
@@ -788,10 +793,10 @@ Status decodeTextureBlock(
     }
     const std::span<uint8_t> splitBuf(scratch, output.size());
     if (innerMode == gpu::kBlockModeFast) {
-        Status st = decodeFastBlock(innerPayload, splitBuf);
+        Status st = detail::decodeFastForLayout(layout, innerPayload, splitBuf);
         if (!st.isOk()) return st;
     } else if (innerMode == gpu::kBlockModeBalanced) {
-        Status st = decodeBalancedBlock(innerPayload, splitBuf);
+        Status st = detail::decodeBalancedForLayout(layout, innerPayload, splitBuf);
         if (!st.isOk()) return st;
     } else {
         return Status::error(ErrorCode::UnsupportedProfile, "Texture invalid innerMode");

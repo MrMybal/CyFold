@@ -2,6 +2,7 @@
 
 #include "../core/FixedMath.h"
 #include "../core/Scratch.h"
+#include "LayoutCodecs.h"
 #include "LzCopy.h"
 
 #include <algorithm>
@@ -86,15 +87,16 @@ Status encodeWithInner(
     uint32_t stride,
     uint8_t level,
     uint32_t preferredInnerMode,
+    FrameLayout layout,
     std::vector<uint8_t>& outPayload) {
     std::vector<uint8_t> innerPayload;
     uint32_t chosenMode = preferredInnerMode;
 
     if (preferredInnerMode == gpu::kBlockModeFast) {
-        Status st = encodeFastBlock(filtered, level, innerPayload);
+        Status st = detail::encodeFastForLayout(layout, filtered, level, innerPayload);
         if (!st.isOk()) return st;
     } else if (preferredInnerMode == gpu::kBlockModeBalanced) {
-        Status st = encodeBalancedBlock(filtered, level, innerPayload);
+        Status st = detail::encodeBalancedForLayout(layout, filtered, level, innerPayload);
         if (!st.isOk()) return st;
     } else {
         innerPayload.assign(filtered.begin(), filtered.end());
@@ -518,8 +520,8 @@ Status encodeStructuredBlock(
     std::vector<uint8_t>& outPayload,
     uint8_t& outFilterMask,
     uint8_t& outStride) {
-    if (input.size() > kMaxBlockSize) {
-        return Status::error(ErrorCode::InvalidArgument, "Structured block exceeds 64 KB");
+    if (input.size() > maxBlockSizeForLayout(options.frameLayout)) {
+        return Status::error(ErrorCode::InvalidArgument, "Structured block exceeds the layout's block size");
     }
     const uint32_t stride = isValidStructuredStride(options.structuredStride)
                                 ? static_cast<uint32_t>(options.structuredStride)
@@ -536,7 +538,8 @@ Status encodeStructuredBlock(
         std::vector<uint8_t> filtered;
         const uint8_t applied = applyForwardFilters(input, mask, stride, filtered);
         outFilterMask = applied;
-        return encodeWithInner(filtered, applied, stride, options.level, preferredInner, outPayload);
+        return encodeWithInner(filtered, applied, stride, options.level, preferredInner, options.frameLayout,
+                               outPayload);
     }
 
     // Auto mode: rank deterministic pre-filter candidates with fast O(N) entropy/run estimator,
@@ -584,7 +587,7 @@ Status encodeStructuredBlock(
     for (size_t t = 0u; t < trialsToRun; ++t) {
         std::vector<uint8_t> trial;
         Status st = encodeWithInner(
-            scored[t].filtered, scored[t].mask, stride, options.level, preferredInner, trial);
+            scored[t].filtered, scored[t].mask, stride, options.level, preferredInner, options.frameLayout, trial);
         if (!st.isOk()) {
             return st;
         }
@@ -602,7 +605,8 @@ Status encodeStructuredBlock(
 
 Status decodeStructuredBlock(
     std::span<const uint8_t> payload,
-    std::span<uint8_t> output) {
+    std::span<uint8_t> output,
+    FrameLayout layout) {
     if (payload.size() < sizeof(gpu::StructuredBlockHeader)) {
         return Status::error(ErrorCode::TruncatedInput, "Structured block shorter than header");
     }
@@ -616,7 +620,7 @@ Status decodeStructuredBlock(
     if ((filterMask & ~0x07u) != 0u || !isValidStructuredStride(stride)) {
         return Status::error(ErrorCode::CorruptedHeader, "Structured block invalid filterMask or stride");
     }
-    if (filteredSize > kMaxBlockSize + 4096u) {
+    if (!isValidFrameLayout(layout) || filteredSize > maxBlockSizeForLayout(layout) + 4096u) {
         return Status::error(ErrorCode::CorruptedHeader, "Structured block filteredSize exceeds limit");
     }
     const std::span<const uint8_t> innerPayload = payload.subspan(sizeof(gpu::StructuredBlockHeader));
@@ -647,10 +651,10 @@ Status decodeStructuredBlock(
             std::memcpy(innerOut.data(), innerPayload.data(), filteredSize);
         }
     } else if (innerMode == gpu::kBlockModeFast) {
-        Status st = decodeFastBlock(innerPayload, innerOut);
+        Status st = detail::decodeFastForLayout(layout, innerPayload, innerOut);
         if (!st.isOk()) return st;
     } else if (innerMode == gpu::kBlockModeBalanced) {
-        Status st = decodeBalancedBlock(innerPayload, innerOut);
+        Status st = detail::decodeBalancedForLayout(layout, innerPayload, innerOut);
         if (!st.isOk()) return st;
     } else {
         return Status::error(ErrorCode::UnsupportedProfile, "Structured invalid innerMode");

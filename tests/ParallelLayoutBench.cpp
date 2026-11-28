@@ -1,6 +1,6 @@
-// Format v1 vs v2 measurements on real files (docs/FormatV2.md section "Measurements").
+// Format v1 vs v2 measurements on real files (docs/ParallelLayout.md section "Measurements").
 //
-//   cyfold_format_v2_bench <file-or-directory> [...]
+//   cyfold_parallel_layout_bench <file-or-directory> [...]
 //
 // A directory argument concatenates every *.h / *.hpp / *.c file below it (sorted, up to 64 MiB).
 // For each corpus: ratio, CPU decode (1 thread / all threads), GPU kernel throughput for the whole
@@ -100,7 +100,7 @@ uint64_t independentSubstreamBytes(const std::vector<uint8_t>& data, uint32_t bl
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::cerr << "usage: cyfold_format_v2_bench <file-or-directory> [...]\n";
+        std::cerr << "usage: cyfold_parallel_layout_bench <file-or-directory> [...]\n";
         return 2;
     }
     const uint32_t hwThreads = std::max(1u, std::thread::hardware_concurrency());
@@ -154,7 +154,7 @@ int main(int argc, char** argv) {
             o.profile = cyfold::Profile::Fast;
             o.level = 5u;
             o.blockSize = c.blockSize;
-            o.formatVersion = c.version;
+            o.frameLayout = static_cast<cyfold::FrameLayout>(c.version);
             o.maxThreads = hwThreads;
             const auto te = std::chrono::steady_clock::now();
             auto comp = cyfold::compress(data, o);

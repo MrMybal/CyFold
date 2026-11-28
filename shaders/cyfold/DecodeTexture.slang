@@ -11,13 +11,39 @@ import CyFoldShared;
 
 [[vk::push_constant]] cyfold::gpu::DispatchDesc gDispatch;
 
+// Compiled twice: classic layout (default) and, with -DCYFOLD_PARALLEL_LAYOUT, as the parallel-layout
+// shader (DecodeParallelTexture.slang): 128 threads, inner Fast / Balanced payloads decoded by the
+// parallel LZ engine, scratch slots sized from the push constants. The inverse filters are identical.
+#if defined(CYFOLD_PARALLEL_LAYOUT)
+#include "ParallelLzEngine.slang"
+static const uint kGroupThreads = kThreads;
+#define CYFOLD_GROUP_THREADS 128
+#define CYFOLD_FRAME_VERSION 2u
+#else
+static const uint kGroupThreads = 32u;
+#define CYFOLD_GROUP_THREADS 32
+#define CYFOLD_FRAME_VERSION 1u
+#endif
+
+// gScratch -> gOutput word copy by the whole workgroup.
+void copyStageToOutput(uint srcBase, uint dstBase, uint byteCount, uint tid) {
+    uint wordCount = (byteCount + 3u) >> 2u;
+    for (uint w = tid; w < wordCount; w += kGroupThreads) {
+        gOutput.Store(dstBase + w * 4u, gScratch.Load(srcBase + w * 4u));
+    }
+}
+
 uint pack4Bytes(uint b0, uint b1, uint b2, uint b3) {
     return b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
 }
 
 [shader("compute")]
-[numthreads(32, 1, 1)]
+[numthreads(CYFOLD_GROUP_THREADS, 1, 1)]
+#if defined(CYFOLD_PARALLEL_LAYOUT)
+void csDecodeParallelTexture(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadID) {
+#else
 void csDecodeTexture(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadID) {
+#endif
     uint tid = localId.x;
     uint errCount = 0u;
     uint errStride = 0u;
@@ -28,7 +54,7 @@ void csDecodeTexture(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadI
 
     uint err = cyfold::checkDirectoryEntry(
         gDispatch, cyfold::bufferBytes(gCompressed), cyfold::bufferBytesRW(gOutput), blockIdx);
-    if (err == 0u) err = cyfold::checkFrameVersion(gCompressed, gDispatch.frameByteSize, 1u);
+    if (err == 0u) err = cyfold::checkFrameVersion(gCompressed, gDispatch.frameByteSize, CYFOLD_FRAME_VERSION);
     if (err != 0u) {
         if (tid == 0u) gErrorFlags[blockIdx] = err;
         return;
@@ -37,14 +63,27 @@ void csDecodeTexture(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadI
     cyfold::gpu::BlockDesc desc =
         cyfold::loadBlockDesc(gCompressed, gDispatch.directoryOffset, blockIdx);
     uint mode = cyfold::readBlockMode(desc);
+#if defined(CYFOLD_PARALLEL_LAYOUT)
+    if (!cyfold::shaderOwnsMode(cyfold::kShaderIdParallelTexture, mode)) return; // routed to another shader
+    err = validateParallelBlockRanges(gDispatch, desc);
+    uint scratchBase = 0u;
+    uint slotBytes = 0u;
+    if (err == 0u) {
+        err = resolveParallelScratch(groupId.x, gDispatch.scratchStrideBytes, cyfold::bufferBytesRW(gScratch),
+                                     scratchBase, slotBytes);
+    }
+    uint stage = scratchBase + 4u * slotBytes;
+#else
     if (!cyfold::shaderOwnsMode(cyfold::kShaderIdTexture, mode)) return; // routed to another shader
-
     err = cyfold::validateBlockRanges(gDispatch, desc);
     uint scratchBase = 0u;
     if (err == 0u) {
         err = cyfold::resolveScratchBase(
             groupId.x, gDispatch.scratchStrideBytes, cyfold::bufferBytesRW(gScratch), scratchBase);
     }
+    uint slotBytes = cyfold::kScratchSlotBytes;
+    uint stage = scratchBase + cyfold::kScratchSlotStage;
+#endif
     if (err != 0u) {
         if (tid == 0u) gErrorFlags[blockIdx] = err;
         return;
@@ -73,6 +112,8 @@ void csDecodeTexture(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadI
         err = 503u;
     } else if (texBlockCount > k) {
         err = 502u; // texBlockCount * blockBytes > outSize (overflow-safe)
+    } else if (outSize > slotBytes) {
+        err = 505u; // bounds every staging-slot access below
     } else if (innerMode == cyfold::gpu::kBlockModeStoredRaw && innerSize != outSize) {
         err = 504u;
     } else if (innerMode != cyfold::gpu::kBlockModeStoredRaw && innerMode != cyfold::gpu::kBlockModeFast &&
@@ -85,7 +126,16 @@ void csDecodeTexture(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadI
     }
 
     // Step 1: decode the split-stream payload into the scratch staging slot.
-    uint stage = scratchBase + cyfold::kScratchSlotStage;
+#if defined(CYFOLD_PARALLEL_LAYOUT)
+    if (innerMode == cyfold::gpu::kBlockModeStoredRaw) {
+        copyRawCompressedToDst(true, innerOff, stage, outSize, tid);
+        workgroupStorageBarrier();
+    } else if (innerMode == cyfold::gpu::kBlockModeFast) {
+        err = decodeParallelFastPayload(innerOff, innerSize, true, stage, outSize, tid);
+    } else {
+        err = decodeParallelBalancedPayload(innerOff, innerSize, scratchBase, slotBytes, true, stage, outSize, tid);
+    }
+#else
     if (innerMode == cyfold::gpu::kBlockModeStoredRaw) {
         cyfold::copyRawFromCompressed(gCompressed, innerOff, gScratch, stage, outSize, tid);
         cyfold::syncStorage();
@@ -99,6 +149,7 @@ void csDecodeTexture(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadI
         err = cyfold::decodeBalancedPayload(
             gCompressed, innerOff, innerSize, gScratch, scratchBase, gScratch, stage, outSize, tid);
     }
+#endif
     if (err != 0u) {
         if (tid == 0u) gErrorFlags[blockIdx] = err;
         return;
@@ -109,7 +160,7 @@ void csDecodeTexture(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadI
     if (fmt == cyfold::gpu::kTexFmtBC1) {
         uint s0 = stage;
         uint s1 = stage + k * 4u;
-        for (uint i = tid; i < k; i += 32u) {
+        for (uint i = tid; i < k; i += kGroupThreads) {
             uint w0 = cyfold::readU32RW(gScratch, s0 + i * 4u);
             uint w1 = cyfold::readU32RW(gScratch, s1 + i * 4u);
             gOutput.Store(dstBase + i * 8u + 0u, w0);
@@ -118,7 +169,7 @@ void csDecodeTexture(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadI
     } else if (fmt == cyfold::gpu::kTexFmtBC4) {
         uint s0 = stage;
         uint s1 = stage + k * 2u;
-        for (uint i = tid; i < k; i += 32u) {
+        for (uint i = tid; i < k; i += kGroupThreads) {
             uint b0 = cyfold::readU8RW(gScratch, s0 + i * 2u + 0u);
             uint b1 = cyfold::readU8RW(gScratch, s0 + i * 2u + 1u);
             uint b2 = cyfold::readU8RW(gScratch, s1 + i * 6u + 0u);
@@ -134,7 +185,7 @@ void csDecodeTexture(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadI
         uint s0 = stage;
         uint s1 = stage + k * 4u;
         uint s2 = stage + k * 10u;
-        for (uint i = tid; i < k; i += 32u) {
+        for (uint i = tid; i < k; i += kGroupThreads) {
             uint r0 = cyfold::readU8RW(gScratch, s0 + i * 4u + 0u);
             uint r1 = cyfold::readU8RW(gScratch, s0 + i * 4u + 1u);
             uint g0 = cyfold::readU8RW(gScratch, s0 + i * 4u + 2u);
@@ -164,7 +215,7 @@ void csDecodeTexture(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadI
         uint s1 = stage + k * 2u;
         uint s2 = stage + k * 6u;
         uint s3 = stage + k * 10u;
-        for (uint i = tid; i < k; i += 32u) {
+        for (uint i = tid; i < k; i += kGroupThreads) {
             uint b0 = cyfold::readU8RW(gScratch, s0 + i * 2u + 0u);
             uint b1 = cyfold::readU8RW(gScratch, s0 + i * 2u + 1u);
             uint b2 = cyfold::readU8RW(gScratch, s1 + i * 4u + 0u);
@@ -191,7 +242,7 @@ void csDecodeTexture(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadI
         uint s0 = stage;
         uint s1 = stage + k * 4u;
         uint s2 = stage + k * 10u;
-        for (uint i = tid; i < k; i += 32u) {
+        for (uint i = tid; i < k; i += kGroupThreads) {
             uint w0 = cyfold::readU32RW(gScratch, s0 + i * 4u);
             uint b4 = cyfold::readU8RW(gScratch, s1 + i * 6u + 0u);
             uint b5 = cyfold::readU8RW(gScratch, s1 + i * 6u + 1u);

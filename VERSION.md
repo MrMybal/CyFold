@@ -16,7 +16,7 @@ Frames written with `Profile::Auto` (profile id 4) cannot be read by 0.1.0 decod
 - Branch-free scalar rANS renormalisation (Balanced about 1.6× faster on ARM); CPU suites verified on a Meta Quest 3 with `scripts/build_android.py --run-on-device`.
 - CI workflow (Linux GCC/Clang with ASan/UBSan, Windows MSVC, Android cross-compile); Linux GCC 13 suites verified with sanitizers.
 - `VulkanRunner` reuses its device and staging buffers across frames.
-- Format v2 prototype (opt-in, `CompressOptions::formatVersion = 2`, Fast profile only): FastV2 blocks of up to 256 KiB with 24-bit offsets, decoded by 128 GPU threads per block. On a 32 MB DLL (RTX 3090), GPU decode goes from 5.4 to 18.1 GB/s and a 1 MiB streaming request from 5.2 to 1.3 ms at the same ratio with 64 KiB blocks; 256 KiB blocks gain about 7 % ratio. v1 stays the default and v1 frames decode exactly as before. See [FormatV2.md](docs/FormatV2.md).
+- Format v2 prototype (opt-in, `CompressOptions::formatVersion = 2`, Fast profile only): FastV2 blocks of up to 256 KiB with 24-bit offsets, decoded by 128 GPU threads per block. On a 32 MB DLL (RTX 3090), GPU decode goes from 5.4 to 18.1 GB/s and a 1 MiB streaming request from 5.2 to 1.3 ms at the same ratio with 64 KiB blocks; 256 KiB blocks gain about 7 % ratio. v1 stays the default and v1 frames decode exactly as before. See [ParallelLayout.md](docs/ParallelLayout.md).
 
 ## 0.1.0 (2026-11-28)
 - Initial standalone C++20 + Slang GPU-native compression library.

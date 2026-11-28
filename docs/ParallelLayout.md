@@ -41,7 +41,7 @@ directory, 4-byte aligned payloads, same checksums. Differences:
 
 * `magic1 = 0x0200444C` (version byte 2). Decoders accept versions 1 and 2. `FrameInfo::formatVersion`
   reports it.
-* `blockSize` ∈ {16, 32, 64, 128, 256} KiB (`isValidBlockSizeForVersion`). The default
+* `blockSize` ∈ {16, 32, 64, 128, 256} KiB (`isValidBlockSizeForLayout`). The default
   `DecodeLimits::maxBlockSize` is now 262144; v1 frames are still capped at 64 KiB by the format.
 * The profile id must be `Fast` (0). Block modes are `StoredRaw` (0) or `Fast` (1, with a FastV2 payload).
   Any other mode is rejected by the directory parser (modes 2–4 are reserved for future v2 profiles).
@@ -50,7 +50,7 @@ directory, 4-byte aligned payloads, same checksums. Differences:
 ## 4. FastV2 block payload
 
 ```text
-FastV2BlockHeader (32 B): tokenCount, literalCount, matchCount, ext8Count,
+ParallelFastBlockHeader (32 B): tokenCount, literalCount, matchCount, ext8Count,
                           ext16Count, offsetWidth (2|3), reserved0 = 0, reserved1 = 0
 offsets  [matchCount * offsetWidth bytes, little-endian]   padded to 4
 ext16    [ext16Count * u16]                                 padded to 4
@@ -78,7 +78,7 @@ token consumes is known from its nibbles and its ext8 values. Every cursor (ext8
 literal, output position) is therefore an exclusive prefix sum of token-local values, which is what
 makes the parse parallel.
 
-Encoder rules (`encodeFastV2Block`):
+Encoder rules (`encodeParallelFastBlock`):
 
 * Same greedy hash parse as v1 Fast; the hash is 12 bits for blocks ≤ 64 KiB (identical parse to v1)
   and 14 bits above that.
@@ -91,7 +91,7 @@ Encoder rules (`encodeFastV2Block`):
 Ratio cost of the format itself, at equal parse: about +0.04 % (one more ext8 byte for 255 ≤ ext < 510,
 plus the 32-byte header). The 128 / 256 KiB blocks then gain 4–11 % (table in section 6).
 
-## 5. GPU decoder (`shaders/cyfold/DecodeFastV2.slang`)
+## 5. GPU decoder (`shaders/cyfold/DecodeParallelFast.slang`)
 
 One workgroup of **128 threads** (4 × 32-lane warps) per block, no scratch buffer, **15.5 KiB groupshared**.
 The block is processed in chunks of up to 512 tokens.
@@ -152,7 +152,7 @@ NVIDIA-only test machine**).
 ## 6. Measurements
 
 RTX 3090 (P0 clocks, verified with `nvidia-smi`), 24-thread CPU, Profile::Fast level 5,
-`cyfold_format_v2_bench`. "GPU GB/s" decodes the whole corpus as one frame. "GPU x MiB" is the
+`cyfold_parallel_layout_bench`. "GPU GB/s" decodes the whole corpus as one frame. "GPU x MiB" is the
 kernel time of one streaming request: a frame made from x MiB taken in the middle of the corpus.
 
 **nvcuvid.dll (32,166,632 B)**
@@ -213,8 +213,8 @@ Summary:
 cmake -S . -B build/gpu -DCYFOLD_BUILD_TESTS=ON -DCYFOLD_BUILD_GPU_TESTS=ON -DCYFOLD_BUILD_MEASUREMENTS=ON \
       -DCYFOLD_SLANG_DIR=<slang sdk>
 cmake --build build/gpu --config Release
-ctest --test-dir build/gpu -C Release            # includes cyfold_format_v2_regression and cyfold_gpu_format_v2_regression
-build/gpu/Release/cyfold_format_v2_bench <file-or-directory> ...
+ctest --test-dir build/gpu -C Release            # includes cyfold_parallel_layout_regression and cyfold_gpu_parallel_layout_regression
+build/gpu/Release/cyfold_parallel_layout_bench <file-or-directory> ...
 ```
 
 The bench sets `VulkanRunnerConfig::benchmarkRepeats = 64`. Each timed submission repeats the decode
