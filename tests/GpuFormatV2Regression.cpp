@@ -100,11 +100,13 @@ void verifyV2(cyfold::gpu::VulkanRunner& runner, const std::string& label, const
     auto comp = cyfold::compress(input, o);
     CHECK(comp.isOk());
     if (!comp.isOk()) return;
-    auto cpu = cyfold::decompress(comp.value());
+    cyfold::DecodeLimits lim{};
+    lim.maxExpansionRatio = 0u; // all-zero 256 KiB blocks exceed the default 1024:1 cap
+    auto cpu = cyfold::decompress(comp.value(), lim);
     CHECK(cpu.isOk() && cpu.value() == input);
     std::vector<uint8_t> gpuOut;
     cyfold::gpu::GpuDecodeStats stats{};
-    const cyfold::Status st = runner.decompressFrame(comp.value(), gpuOut, &stats);
+    const cyfold::Status st = runner.decompressFrame(comp.value(), gpuOut, &stats, lim);
     CHECK(st.isOk());
     if (!st.isOk()) {
         std::cerr << "  GPU failed for " << label << " bs=" << blockSize << ": " << st.toString() << "\n";
@@ -200,7 +202,7 @@ int main() {
     const std::vector<uint8_t> zeros(700001u, 0u);
 
     for (uint32_t bs : {16384u, 65536u, 131072u, 262144u}) {
-        for (uint8_t lv : {1u, 5u, 9u}) {
+        for (uint8_t lv : {uint8_t{1u}, uint8_t{5u}, uint8_t{9u}}) {
             verifyV2(runner, "text", text, bs, lv);
             verifyV2(runner, "periodic", periodic, bs, lv);
         }

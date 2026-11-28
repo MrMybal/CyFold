@@ -101,7 +101,10 @@ void roundTrip(const char* label, const std::vector<uint8_t>& input, uint32_t bl
     const auto& frame = comp.value();
     CHECK(frameVersion(frame) == 2u);
 
-    auto dec = cyfold::decompress(frame);
+    // All-zero 256 KiB blocks compress ~4000:1, beyond the default anti-bomb ratio (1024): disable it here.
+    cyfold::DecodeLimits lim{};
+    lim.maxExpansionRatio = 0u;
+    auto dec = cyfold::decompress(frame, lim);
     CHECK(dec.isOk());
     if (!dec.isOk()) {
         std::cerr << "  decompress " << label << " bs=" << blockSize << " L" << int(level) << ": "
@@ -111,14 +114,14 @@ void roundTrip(const char* label, const std::vector<uint8_t>& input, uint32_t bl
     CHECK(dec.value() == input);
 
     std::vector<uint8_t> par(input.size());
-    auto parRes = cyfold::decompressToBuffer(frame, par, cyfold::DecodeLimits{}, jobs);
+    auto parRes = cyfold::decompressToBuffer(frame, par, lim, jobs);
     CHECK(parRes.isOk() && par == input);
 
     // Streaming API: header -> directory -> per-block payloads.
-    auto dirBytes = cyfold::frameDirectoryBytes(std::span<const uint8_t>(frame.data(), 48u));
+    auto dirBytes = cyfold::frameDirectoryBytes(std::span<const uint8_t>(frame.data(), 48u), lim);
     CHECK(dirBytes.isOk());
     if (dirBytes.isOk()) {
-        auto info = cyfold::inspectFrameDirectory(std::span<const uint8_t>(frame.data(), dirBytes.value()), frame.size());
+        auto info = cyfold::inspectFrameDirectory(std::span<const uint8_t>(frame.data(), dirBytes.value()), frame.size(), lim);
         CHECK(info.isOk());
         if (info.isOk()) {
             CHECK(info.value().formatVersion == 2u);
