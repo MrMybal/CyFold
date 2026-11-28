@@ -1,5 +1,9 @@
 # `.cyfold` Binary Format Specification (v1)
 
+> Format **v2** (version byte 2, blocks up to 256 KiB, FastV2 payloads decodable in parallel inside a
+> block on the GPU) is specified in [FormatV2.md](FormatV2.md). Everything below describes v1, which
+> stays the default and decodes exactly as before.
+
 All multi-byte integers are **little-endian**. Every shared descriptor in `include/cyfold/shared/GpuFrameDesc.h` is strictly **16-byte aligned**, uses exclusively 32-bit `uint32_t` fields (no `shaderInt64` dependency), and is shared verbatim between C++20 and Slang.
 
 ## 1. Frame Layout
