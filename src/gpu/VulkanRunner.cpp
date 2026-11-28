@@ -19,8 +19,13 @@ namespace cyfold::gpu {
 
 namespace {
 
-// Groupshared footprint of the decode shaders (s_slotToSym + s_symFreqCdf + s_ring + lane tables + err).
-constexpr uint32_t kRequiredSharedMemoryBytes = (1024u + 256u + 4096u + 3u * 32u + 1u) * 4u;
+// Largest groupshared footprint of the decode shaders: DecodeFastV2 (16 KiB ring + 4 x 512 token
+// records + scan / flag / carry); the v1 rANS shaders need (1024 + 256 + 4096 + 3 * 32 + 1) * 4 bytes.
+constexpr uint32_t kRequiredSharedMemoryBytesV1 = (1024u + 256u + 4096u + 3u * 32u + 1u) * 4u;
+constexpr uint32_t kRequiredSharedMemoryBytesV2 = (4096u + 4u * 512u + 1u + 32u + 1u + 2u) * 4u;
+constexpr uint32_t kRequiredSharedMemoryBytes =
+    kRequiredSharedMemoryBytesV1 > kRequiredSharedMemoryBytesV2 ? kRequiredSharedMemoryBytesV1
+                                                                : kRequiredSharedMemoryBytesV2;
 constexpr uint64_t kDefaultScratchBytesPerDispatch = 256ULL * 1024ULL * 1024ULL;
 
 struct BufferAlloc {
@@ -707,6 +712,7 @@ Status VulkanRunner::initialize(const VulkanRunnerConfig& config) {
         {GpuDecodeShader::DecodeRans32, "DecodeRans32.cs.spv", "csDecodeRans32"},
         {GpuDecodeShader::DecodeStructured, "DecodeStructured.cs.spv", "csDecodeStructured"},
         {GpuDecodeShader::DecodeTexture, "DecodeTexture.cs.spv", "csDecodeTexture"},
+        {GpuDecodeShader::DecodeFastV2, "DecodeFastV2.cs.spv", "csDecodeFastV2"},
     };
 
     for (const auto& s : specs) {

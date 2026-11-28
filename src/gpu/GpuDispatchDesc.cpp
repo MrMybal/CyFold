@@ -65,7 +65,7 @@ Result<GpuDispatchPlan> buildGpuDispatchPlanFromInfo(
                 ErrorCode::CorruptedHeader,
                 "GPU decode requires 4-byte aligned block output offsets (non-final blocks must be blockSize)");
         }
-        const GpuDecodeShader shader = gpuDecodeShaderForBlockMode(b.blockCodecMode & 0xFFu);
+        const GpuDecodeShader shader = gpuDecodeShaderForBlock(info.formatVersion, b.blockCodecMode & 0xFFu);
         ShaderBlockRange& r = ranges[static_cast<size_t>(shader)];
         r.first = std::min(r.first, i);
         r.last = std::max(r.last, i);

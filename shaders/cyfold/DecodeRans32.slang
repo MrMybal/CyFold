@@ -24,6 +24,7 @@ void csDecodeRans32(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadID
 
     uint err = cyfold::checkDirectoryEntry(
         gDispatch, cyfold::bufferBytes(gCompressed), cyfold::bufferBytesRW(gOutput), blockIdx);
+    if (err == 0u) err = cyfold::checkFrameVersion(gCompressed, gDispatch.frameByteSize, 1u);
     if (err != 0u) {
         if (tid == 0u) gErrorFlags[blockIdx] = err;
         return;

@@ -8,7 +8,7 @@ namespace cyfold {
 struct DecodeLimits {
     uint64_t maxUncompressedBytes = 512ULL * 1024ULL * 1024ULL; // 512 MiB default ceiling
     uint32_t maxBlockCount = 1'048'576u;
-    uint32_t maxBlockSize = 65536u;
+    uint32_t maxBlockSize = 262144u; // v1 frames are capped at 65536 by the format itself
     uint32_t maxExpansionRatio = 1024u; // 0 disables ratio cap
     bool verifyHeaderChecksum = true;
     bool verifyFrameChecksum = true;

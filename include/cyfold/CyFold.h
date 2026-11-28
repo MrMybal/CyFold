@@ -11,6 +11,7 @@
 #include "cyfold/shared/GpuFrameDesc.h"
 #include "cyfold/codec/FrameCodec.h"
 #include "cyfold/codec/FastCodec.h"
+#include "cyfold/codec/FastV2Codec.h"
 #include "cyfold/codec/Rans32.h"
 #include "cyfold/codec/BalancedCodec.h"
 #include "cyfold/codec/StructuredCodec.h"

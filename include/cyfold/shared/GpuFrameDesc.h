@@ -8,6 +8,9 @@ CYFOLD_SHARED_NAMESPACE_BEGIN
 // Little-endian magic bytes: {'C','Y','F','O','L','D','\0','\x01'}
 CYFOLD_CONSTEXPR CYFOLD_U32 kFrameMagic0 = 0x4F465943u; // "CYFO"
 CYFOLD_CONSTEXPR CYFOLD_U32 kFrameMagic1 = 0x0100444Cu; // "LD\0\x01"
+// Format v2 (docs/FormatV2.md): same container, version byte 2, blocks up to 256 KiB, FastV2 payloads.
+CYFOLD_CONSTEXPR CYFOLD_U32 kFrameMagic1V2 = 0x0200444Cu; // "LD\0\x02"
+CYFOLD_CONSTEXPR CYFOLD_U32 kFormatV2MaxBlockBytes = 262144u;
 
 CYFOLD_CONSTEXPR CYFOLD_U32 kRansLanes = 32u;
 CYFOLD_CONSTEXPR CYFOLD_U32 kRansProbBits = 12u;
@@ -87,6 +90,23 @@ CYFOLD_PUBLIC struct CYFOLD_ALIGN16 FastBlockHeader {
 };
 CYFOLD_STATIC_ASSERT(sizeof(FastBlockHeader) == 16u, "FastBlockHeader must be 16 bytes");
 CYFOLD_STATIC_ASSERT(alignof(FastBlockHeader) == 16u, "FastBlockHeader must be 16-byte aligned");
+
+// 32-byte header for a FastV2 (format v2, parallel-parse Split-Stream LZ) block payload.
+// Layout after the header: offsets[matchCount * offsetWidth] (pad 4) | ext16[ext16Count] (pad 4) |
+// tokens[tokenCount] | ext8[ext8Count] | literals[literalCount]; the payload ends exactly there.
+CYFOLD_PUBLIC struct CYFOLD_ALIGN16 FastV2BlockHeader {
+    CYFOLD_FIELD_U32 tokenCount;
+    CYFOLD_FIELD_U32 literalCount;
+    CYFOLD_FIELD_U32 matchCount;
+    CYFOLD_FIELD_U32 ext8Count;
+
+    CYFOLD_FIELD_U32 ext16Count;
+    CYFOLD_FIELD_U32 offsetWidth; // 2 or 3 bytes per offset
+    CYFOLD_FIELD_U32 reserved0;   // must be 0
+    CYFOLD_FIELD_U32 reserved1;   // must be 0
+};
+CYFOLD_STATIC_ASSERT(sizeof(FastV2BlockHeader) == 32u, "FastV2BlockHeader must be 32 bytes");
+CYFOLD_STATIC_ASSERT(alignof(FastV2BlockHeader) == 16u, "FastV2BlockHeader must be 16-byte aligned");
 
 // 48-byte header for a Balanced (LZ77 rep-offsets + 32-way rANS) block payload.
 CYFOLD_PUBLIC struct CYFOLD_ALIGN16 BalancedBlockHeader {

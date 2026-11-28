@@ -14,6 +14,7 @@
 namespace cyfold {
 
 struct FrameInfo {
+    uint8_t formatVersion = 1u; // .cyfold container version (magic1 high byte): 1 or 2
     uint64_t uncompressedSize = 0ULL;
     uint32_t blockSize = kDefaultBlockSize;
     uint32_t blockCount = 0u;
@@ -141,6 +142,13 @@ namespace detail {
     std::span<const uint8_t> payload,
     const gpu::BlockDesc& desc,
     std::span<uint8_t> output);
+
+// Version-aware variant (format v2 frames only carry StoredRaw / FastV2 blocks).
+[[nodiscard]] Status decodeBlockPayload(
+    std::span<const uint8_t> payload,
+    const gpu::BlockDesc& desc,
+    std::span<uint8_t> output,
+    uint32_t formatVersion);
 } // namespace detail
 
 } // namespace cyfold

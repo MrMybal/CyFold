@@ -17,10 +17,11 @@ enum class GpuDecodeShader : uint8_t {
     DecodeFast = 0,
     DecodeRans32 = 1,
     DecodeStructured = 2,
-    DecodeTexture = 3
+    DecodeTexture = 3,
+    DecodeFastV2 = 4 // format v2 frames (StoredRaw + FastV2 blocks), intra-block parallel LZ
 };
 
-inline constexpr uint32_t kGpuDecodeShaderCount = 4u;
+inline constexpr uint32_t kGpuDecodeShaderCount = 5u;
 
 [[nodiscard]] constexpr std::string_view gpuDecodeShaderName(GpuDecodeShader shader) noexcept {
     switch (shader) {
@@ -28,6 +29,7 @@ inline constexpr uint32_t kGpuDecodeShaderCount = 4u;
         case GpuDecodeShader::DecodeRans32: return "DecodeRans32";
         case GpuDecodeShader::DecodeStructured: return "DecodeStructured";
         case GpuDecodeShader::DecodeTexture: return "DecodeTexture";
+        case GpuDecodeShader::DecodeFastV2: return "DecodeFastV2";
     }
     return "Unknown";
 }
@@ -38,6 +40,7 @@ inline constexpr uint32_t kGpuDecodeShaderCount = 4u;
         case GpuDecodeShader::DecodeRans32: return "csDecodeRans32";
         case GpuDecodeShader::DecodeStructured: return "csDecodeStructured";
         case GpuDecodeShader::DecodeTexture: return "csDecodeTexture";
+        case GpuDecodeShader::DecodeFastV2: return "csDecodeFastV2";
     }
     return "";
 }
@@ -48,6 +51,7 @@ inline constexpr uint32_t kGpuDecodeShaderCount = 4u;
         case GpuDecodeShader::DecodeRans32: return "cyfold/DecodeRans32.slang";
         case GpuDecodeShader::DecodeStructured: return "cyfold/DecodeStructured.slang";
         case GpuDecodeShader::DecodeTexture: return "cyfold/DecodeTexture.slang";
+        case GpuDecodeShader::DecodeFastV2: return "cyfold/DecodeFastV2.slang";
     }
     return "";
 }
@@ -76,8 +80,13 @@ inline constexpr uint64_t kGpuDefaultMaxScratchBytesPerDispatch = 1ULL << 27u; /
     }
 }
 
+// Version-aware routing: every block of a format v2 frame goes to DecodeFastV2.
+[[nodiscard]] constexpr GpuDecodeShader gpuDecodeShaderForBlock(uint32_t formatVersion, uint32_t mode) noexcept {
+    return formatVersion == 2u ? GpuDecodeShader::DecodeFastV2 : gpuDecodeShaderForBlockMode(mode);
+}
+
 [[nodiscard]] constexpr bool gpuDecodeShaderUsesScratch(GpuDecodeShader shader) noexcept {
-    return shader != GpuDecodeShader::DecodeFast;
+    return shader != GpuDecodeShader::DecodeFast && shader != GpuDecodeShader::DecodeFastV2;
 }
 
 // Device / budget limits used to split the work into several dispatches.
