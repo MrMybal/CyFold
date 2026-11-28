@@ -112,7 +112,7 @@ Conservez les notices complètes. Le [manifeste des composants embarqués](third
 ## Références et liens
 
 - [Manuel anglais](Documentation/Documentation.html#/en/overview) · [Manuel français](Documentation/Documentation.html#/fr/overview)
-- [Architecture](docs/Architecture.md) · [Format binaire](docs/FormatSpec.md)
+- [Architecture](docs/Architecture.md) · [Format binaire](docs/FormatSpec.md) · [Format v2 (LZ GPU parallèle)](docs/FormatV2.md)
 - [Intégration GPU](docs/GpuDecompression.md) · [RDO des textures](docs/TextureRdo.md)
 - [Contrats des consommateurs](docs/ConsumerHandoff.md)
 - [Dépôt](https://github.com/MrMybal/CyFold) · [Suivi des problèmes](https://github.com/MrMybal/CyFold/issues)

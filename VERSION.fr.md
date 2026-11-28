@@ -16,6 +16,7 @@ Les trames écrites avec `Profile::Auto` (identifiant de profil 4) ne sont pas l
 - Renormalisation rANS scalaire sans branche (Balanced environ 1,6 fois plus rapide sur ARM) ; suites CPU vérifiées sur un Meta Quest 3 avec `scripts/build_android.py --run-on-device`.
 - Workflow de CI (Linux GCC/Clang avec ASan/UBSan, Windows MSVC, compilation croisée Android) ; suites Linux GCC 13 vérifiées avec les sanitizers.
 - `VulkanRunner` réutilise ses tampons de périphérique et de transfert d’une trame à l’autre.
+- Prototype du format v2 (sur demande, `CompressOptions::formatVersion = 2`, profil Fast uniquement) : blocs FastV2 jusqu’à 256 Kio avec offsets sur 24 bits, décompressés par 128 fils GPU par bloc. Sur une DLL de 32 Mo (RTX 3090), la décompression GPU passe de 5,4 à 18,1 GB/s et une requête de streaming de 1 Mio de 5,2 à 1,3 ms, à taux égal avec des blocs de 64 Kio ; les blocs de 256 Kio gagnent environ 7 % de taux. La v1 reste le format par défaut et ses trames se décompressent exactement comme avant. Voir [FormatV2.md](docs/FormatV2.md).
 
 ## 0.1.0 (2026-11-28)
 
