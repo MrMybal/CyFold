@@ -1,3 +1,6 @@
+#if defined(_MSC_VER)
+#define _CRT_SECURE_NO_WARNINGS 1 // std::getenv for the optional benchmark tuning knobs
+#endif
 #include <chrono>
 #include <cstdlib>
 #include <cmath>
@@ -57,9 +60,6 @@ std::vector<uint8_t> makeBc7Synthetic(size_t size) {
 
 // std::getenv without MSVC's C4996 deprecation noise.
 const char* benchEnv(const char* name) {
-#if defined(_MSC_VER)
-#pragma warning(suppress : 4996)
-#endif
     return std::getenv(name);
 }
 

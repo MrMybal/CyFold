@@ -33,3 +33,4 @@ Thumbs.db
 .CyDocBuild/node_modules/
 .CyDocBuild/.npm-cache/
 docs/ExecutionPlan.md
+.claude/

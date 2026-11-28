@@ -1,6 +1,6 @@
 # Building the CyFold manual
 
-The reader is generated with **CyDoc 0.2.0**, independently of CyFold 0.1.0. Node.js 22+ is needed only to generate it. The distributed reader is `../Documentation/Documentation.html`; keep its entire directory together.
+The reader is generated with **CyDoc 0.2.0**, independently of CyFold 0.2.0. Node.js 22+ is needed only to generate it. The distributed reader is `../Documentation/Documentation.html`; keep its entire directory together.
 
 Use the official [CyDoc repository](https://github.com/MrMybal/CyDoc), with `package.json` version `0.2.0`. In that checkout, run `npm ci` and `npm run build`. Do not install a same-named package from the registry: this CyDoc version is distributed from its checkout or a locally built archive.
 

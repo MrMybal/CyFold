@@ -1,8 +1,8 @@
 # CyFold Version History
 
-## Unreleased
+## 0.2.0 (2026-11-28)
 
-Changes since 0.1.0, not yet assigned a version number. Frames written with `Profile::Auto` (profile id 4) cannot be read by 0.1.0 decoders; all other frames stay readable both ways.
+Frames written with `Profile::Auto` (profile id 4) cannot be read by 0.1.0 decoders; all other frames stay readable both ways.
 
 - Security: GPU shaders validate every Structured/Texture/Balanced/Fast field with overflow-safe 32-bit bounds and reject what the CPU rejects (an untrusted `filteredSize` could previously write out of bounds); `VulkanRunner` checks every `VkResult`, handles device loss and verifies XXH64 on readback; dispatch plans are split by block mode and device limits.
 - Strict directory validation: `directoryOffset == 48`, full-size non-final blocks, aligned, ordered and non-overlapping payloads.

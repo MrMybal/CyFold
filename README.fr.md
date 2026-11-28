@@ -9,7 +9,7 @@
     <td width="400" align="center" valign="middle"><strong>CyFold</strong></td>
     <td width="300" align="right" valign="top">
       <p><sub>Licence de la bibliothèque</sub><br><a href="LICENSE"><strong>MIT</strong></a></p>
-      <p><sub>Version</sub><br><a href="VERSION.fr.md"><strong>0.1.0</strong></a><br><strong>Première publication des sources</strong></p>
+      <p><sub>Version</sub><br><a href="VERSION.fr.md"><strong>0.2.0</strong></a><br><strong>Streaming d’exécution et durcissement</strong></p>
     </td>
   </tr>
 </table>
@@ -18,7 +18,7 @@
 
 Bibliothèque autonome de compression C++20 pour le streaming de ressources, les tableaux numériques et les textures compressées par blocs. Compressez sur CPU, puis décompressez la même trame `.cyfold` avec le SIMD CPU ou les shaders de calcul Slang ciblant Vulkan 1.3.
 
-> **0.1.0 · Première publication des sources**
+> **0.2.0 · Streaming d’exécution et durcissement**
 >
 > Compilation depuis les sources. Consultez les [notes de version et limites](VERSION.fr.md) avant intégration. Aucun statut Alpha, Beta ou Stable n’a été établi.
 

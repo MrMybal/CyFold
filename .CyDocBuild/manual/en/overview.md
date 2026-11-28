@@ -4,13 +4,13 @@ title: CyFold
 description: Compress independent blocks for CPU decoding and GPU streaming.
 section: Guides
 order: 0
-revision: 1
+revision: 2
 next: quickstart
 ---
 
 ## What CyFold does {#purpose}
 
-CyFold 0.1.0 is a C++20 compression library for applications that store or stream binary data. The same `.cyfold` frame can be decoded on the CPU or by the supplied Slang compute shaders. Compression runs on the CPU. GPU decoding targets Vulkan 1.3.
+CyFold 0.2.0 is a C++20 compression library for applications that store or stream binary data. The same `.cyfold` frame can be decoded on the CPU or by the supplied Slang compute shaders. Compression runs on the CPU. GPU decoding targets Vulkan 1.3.
 
 Use it for asset pages, numerical arrays, snapshots or already block-compressed textures. The core has no external library dependencies. A command-line tool is available when built from source.
 

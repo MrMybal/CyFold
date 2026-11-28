@@ -1,8 +1,8 @@
 # Historique des versions de CyFold
 
-## Non publié
+## 0.2.0 (2026-11-28)
 
-Changements depuis 0.1.0, sans numéro de version attribué. Les trames écrites avec `Profile::Auto` (identifiant de profil 4) ne sont pas lisibles par les décodeurs 0.1.0 ; toutes les autres trames restent lisibles dans les deux sens.
+Les trames écrites avec `Profile::Auto` (identifiant de profil 4) ne sont pas lisibles par les décodeurs 0.1.0 ; toutes les autres trames restent lisibles dans les deux sens.
 
 - Sécurité : les shaders GPU valident chaque champ Structured/Texture/Balanced/Fast avec des bornes 32 bits sans débordement et rejettent ce que le CPU rejette (un `filteredSize` non fiable pouvait auparavant écrire hors limites) ; `VulkanRunner` vérifie chaque `VkResult`, gère la perte du périphérique et vérifie XXH64 après relecture ; les plans de dispatch sont découpés selon le mode des blocs et les limites du périphérique.
 - Validation stricte du répertoire : `directoryOffset == 48`, blocs non finaux complets, charges alignées, ordonnées et sans chevauchement.
