@@ -1,0 +1,102 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 24,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "windows-msvc-release",
+      "displayName": "Windows MSVC x64 Release",
+      "generator": "Visual Studio 17 2022",
+      "architecture": "x64",
+      "binaryDir": "${sourceDir}/build/windows-msvc-release",
+      "cacheVariables": {
+        "CYFOLD_BUILD_TESTS": "ON",
+        "CYFOLD_BUILD_EXAMPLES": "ON",
+        "CYFOLD_BUILD_CLI": "ON"
+      }
+    },
+    {
+      "name": "windows-msvc-gpu",
+      "displayName": "Windows MSVC x64 Release + GPU Tests",
+      "inherits": "windows-msvc-release",
+      "binaryDir": "${sourceDir}/build/windows-msvc-gpu",
+      "cacheVariables": {
+        "CYFOLD_BUILD_GPU_TESTS": "ON",
+        "CYFOLD_BUILD_MEASUREMENTS": "ON"
+      }
+    },
+    {
+      "name": "windows-msvc-asan",
+      "displayName": "Windows MSVC x64 Debug + ASan",
+      "generator": "Visual Studio 17 2022",
+      "architecture": "x64",
+      "binaryDir": "${sourceDir}/build/windows-msvc-asan",
+      "cacheVariables": {
+        "CYFOLD_BUILD_TESTS": "ON",
+        "CYFOLD_SANITIZE_ADDRESS": "ON"
+      }
+    },
+    {
+      "name": "unix-release",
+      "displayName": "Unix Release",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/unix-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CYFOLD_BUILD_TESTS": "ON",
+        "CYFOLD_BUILD_EXAMPLES": "ON",
+        "CYFOLD_BUILD_CLI": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "windows-msvc-release",
+      "configurePreset": "windows-msvc-release",
+      "configuration": "Release"
+    },
+    {
+      "name": "windows-msvc-gpu",
+      "configurePreset": "windows-msvc-gpu",
+      "configuration": "Release"
+    },
+    {
+      "name": "windows-msvc-asan",
+      "configurePreset": "windows-msvc-asan",
+      "configuration": "Debug"
+    },
+    {
+      "name": "unix-release",
+      "configurePreset": "unix-release"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "windows-msvc-release",
+      "configurePreset": "windows-msvc-release",
+      "configuration": "Release",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "windows-msvc-gpu",
+      "configurePreset": "windows-msvc-gpu",
+      "configuration": "Release",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "windows-msvc-asan",
+      "configurePreset": "windows-msvc-asan",
+      "configuration": "Debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ]
+}

@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "components": [
+    {
+      "name": "volk",
+      "version": "vulkan-sdk-1.4.350.0",
+      "license": "MIT",
+      "repository": "https://github.com/zeux/volk",
+      "noticePath": "third_party/licenses/volk.LICENSE.md",
+      "scope": "Optional headless Vulkan 1.3 validation runner (CyFold::VulkanRunner) only. CyFold::Core has zero external dependencies."
+    },
+    {
+      "name": "Vulkan-Headers",
+      "version": "vulkan-sdk-1.4.350.0",
+      "license": "Apache-2.0 OR MIT",
+      "repository": "https://github.com/KhronosGroup/Vulkan-Headers",
+      "noticePath": "third_party/licenses/vulkan-headers.LICENSE.md",
+      "scope": "Vulkan 1.3 C API headers for offline zero-SDK builds of optional CyFold::VulkanRunner only."
+    }
+  ]
+}

@@ -1,0 +1,348 @@
+cmake_minimum_required(VERSION 3.24)
+
+project(CyFold
+    VERSION 0.1.0
+    DESCRIPTION "Standalone C++20 + Slang GPU-native high-performance compression library"
+    LANGUAGES C CXX
+)
+
+include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
+include(CTest)
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/SimdTargets.cmake")
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/SlangShaders.cmake")
+
+option(CYFOLD_BUILD_TESTS "Build CyFold unit and regression tests" OFF)
+option(CYFOLD_BUILD_GPU_TESTS "Build CyFold Vulkan 1.3 headless GPU parity tests" OFF)
+option(CYFOLD_BUILD_MEASUREMENTS "Build CyFold CPU/GPU throughput benchmark suite" OFF)
+option(CYFOLD_BUILD_EXAMPLES "Build CyFold example programs" OFF)
+option(CYFOLD_BUILD_CLI "Build cyfold_cli command-line tool" OFF)
+option(CYFOLD_BUILD_CYKIVE_BRIDGE "Build optional CyFold::CyKiveCodec bridge if CyKive is found" ON)
+option(CYFOLD_SANITIZE_ADDRESS "Enable AddressSanitizer (and UBSan where supported)" OFF)
+
+function(cyfold_apply_compiler_flags TARGET_NAME)
+    target_compile_features(${TARGET_NAME} PUBLIC cxx_std_20)
+    set_target_properties(${TARGET_NAME} PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+        POSITION_INDEPENDENT_CODE ON
+    )
+
+    if(MSVC)
+        target_compile_options(${TARGET_NAME} PRIVATE
+            /W4
+            /permissive-
+            /Zc:__cplusplus
+            /utf-8
+            /fp:precise
+            /wd4100
+        )
+        if(CYFOLD_SANITIZE_ADDRESS)
+            target_compile_options(${TARGET_NAME} PUBLIC /fsanitize=address)
+        endif()
+    else()
+        target_compile_options(${TARGET_NAME} PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Wconversion
+            -Wsign-conversion
+            -fno-fast-math
+        )
+        if(CYFOLD_SANITIZE_ADDRESS)
+            target_compile_options(${TARGET_NAME} PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer)
+            target_link_options(${TARGET_NAME} PUBLIC -fsanitize=address,undefined)
+        endif()
+    endif()
+endfunction()
+
+# ---------------------------------------------------------------------------
+# CyFold::Core (zero external dependencies, pure C++20)
+# ---------------------------------------------------------------------------
+add_library(cyfold_core STATIC
+    src/core/Cpu.cpp
+    src/core/JobSystem.cpp
+    src/codec/FrameCodec.cpp
+    src/codec/FastCodec.cpp
+    src/codec/Rans32.cpp
+    src/codec/BalancedCodec.cpp
+    src/codec/StructuredCodec.cpp
+    src/codec/TextureCodec.cpp
+    src/gpu/GpuDispatchDesc.cpp
+)
+add_library(CyFold::Core ALIAS cyfold_core)
+set_target_properties(cyfold_core PROPERTIES EXPORT_NAME Core)
+cyfold_configure_simd_sources(cyfold_core)
+cyfold_apply_compiler_flags(cyfold_core)
+target_include_directories(cyfold_core
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+)
+
+# ---------------------------------------------------------------------------
+# CyFold::GpuShaders (Slang shaders + shared C++20 <-> Slang descriptors)
+# ---------------------------------------------------------------------------
+add_library(cyfold_gpu_shaders INTERFACE)
+add_library(CyFold::GpuShaders ALIAS cyfold_gpu_shaders)
+set_target_properties(cyfold_gpu_shaders PROPERTIES EXPORT_NAME GpuShaders)
+target_link_libraries(cyfold_gpu_shaders INTERFACE cyfold_core)
+
+# ---------------------------------------------------------------------------
+# CyFold::CyFold (umbrella target)
+# ---------------------------------------------------------------------------
+add_library(cyfold INTERFACE)
+add_library(CyFold::CyFold ALIAS cyfold)
+set_target_properties(cyfold PROPERTIES EXPORT_NAME CyFold)
+target_link_libraries(cyfold INTERFACE cyfold_core cyfold_gpu_shaders)
+
+set(CYFOLD_EXPORT_TARGETS cyfold_core cyfold_gpu_shaders cyfold)
+set(CYFOLD_HAS_CYKIVE_BRIDGE FALSE)
+
+# ---------------------------------------------------------------------------
+# CyFold::CyKiveCodec (opt-in bridge implementing cykive::ICompressionCodec)
+# ---------------------------------------------------------------------------
+if(CYFOLD_BUILD_CYKIVE_BRIDGE)
+    set(_cyfold_cykive_hints)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../CyKive/build/install/lib/cmake/CyKive")
+        list(APPEND _cyfold_cykive_hints "${CMAKE_CURRENT_SOURCE_DIR}/../CyKive/build/install")
+    endif()
+    find_package(CyKive CONFIG QUIET HINTS ${_cyfold_cykive_hints})
+    if(TARGET CyKive::Core)
+        add_library(cyfold_cykive_codec STATIC
+            src/bridge/CyKiveCodec.cpp
+        )
+        add_library(CyFold::CyKiveCodec ALIAS cyfold_cykive_codec)
+        set_target_properties(cyfold_cykive_codec PROPERTIES EXPORT_NAME CyKiveCodec)
+        cyfold_apply_compiler_flags(cyfold_cykive_codec)
+        target_link_libraries(cyfold_cykive_codec PUBLIC CyFold::Core CyKive::Core)
+        list(APPEND CYFOLD_EXPORT_TARGETS cyfold_cykive_codec)
+        set(CYFOLD_HAS_CYKIVE_BRIDGE TRUE)
+        message(STATUS "CyFold: Enabled CyFold::CyKiveCodec bridge (found CyKive::Core)")
+    else()
+        message(STATUS "CyFold: CyKive not found; CyFold::CyKiveCodec bridge skipped (pass CMAKE_PREFIX_PATH to enable)")
+    endif()
+endif()
+
+# ---------------------------------------------------------------------------
+# Offline Slang -> SPIR-V Shader Compilation (used by GPU tests, benchmarks, CLI)
+# ---------------------------------------------------------------------------
+set(_cyfold_shader_out_dir "${CMAKE_CURRENT_BINARY_DIR}/shaders")
+set(_cyfold_shader_includes
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyfold"
+    "${CMAKE_CURRENT_SOURCE_DIR}/include/cyfold/shared"
+)
+set(_cyfold_shader_deps
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyfold/CyFoldShared.slang"
+    "${CMAKE_CURRENT_SOURCE_DIR}/include/cyfold/shared/GpuCommon.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/include/cyfold/shared/GpuFrameDesc.h"
+)
+
+if(CYFOLD_HAS_SLANGC AND (CYFOLD_BUILD_GPU_TESTS OR CYFOLD_BUILD_MEASUREMENTS OR CYFOLD_BUILD_CLI))
+    set(_spv_fast "${_cyfold_shader_out_dir}/DecodeFast.cs.spv")
+    set(_spv_rans "${_cyfold_shader_out_dir}/DecodeRans32.cs.spv")
+    set(_spv_struct "${_cyfold_shader_out_dir}/DecodeStructured.cs.spv")
+    set(_spv_tex "${_cyfold_shader_out_dir}/DecodeTexture.cs.spv")
+
+    cyfold_compile_slang_shader(
+        SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyfold/DecodeFast.slang"
+        ENTRY csDecodeFast STAGE compute OUTPUT "${_spv_fast}"
+        INCLUDE_DIRS ${_cyfold_shader_includes} DEPENDS ${_cyfold_shader_deps}
+    )
+    cyfold_compile_slang_shader(
+        SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyfold/DecodeRans32.slang"
+        ENTRY csDecodeRans32 STAGE compute OUTPUT "${_spv_rans}"
+        INCLUDE_DIRS ${_cyfold_shader_includes} DEPENDS ${_cyfold_shader_deps}
+    )
+    cyfold_compile_slang_shader(
+        SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyfold/DecodeStructured.slang"
+        ENTRY csDecodeStructured STAGE compute OUTPUT "${_spv_struct}"
+        INCLUDE_DIRS ${_cyfold_shader_includes} DEPENDS ${_cyfold_shader_deps}
+    )
+    cyfold_compile_slang_shader(
+        SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyfold/DecodeTexture.slang"
+        ENTRY csDecodeTexture STAGE compute OUTPUT "${_spv_tex}"
+        INCLUDE_DIRS ${_cyfold_shader_includes} DEPENDS ${_cyfold_shader_deps}
+    )
+
+    add_custom_target(cyfold_compiled_shaders ALL
+        DEPENDS "${_spv_fast}" "${_spv_rans}" "${_spv_struct}" "${_spv_tex}"
+    )
+endif()
+
+# ---------------------------------------------------------------------------
+# CyFold::VulkanRunner (opt-in headless Vulkan 1.3 runner; vendored volk only)
+# ---------------------------------------------------------------------------
+if(CYFOLD_BUILD_GPU_TESTS OR CYFOLD_BUILD_MEASUREMENTS OR CYFOLD_BUILD_CLI)
+    if(MSVC)
+        set_source_files_properties(third_party/volk/volk.c PROPERTIES COMPILE_OPTIONS "/W0")
+    else()
+        set_source_files_properties(third_party/volk/volk.c PROPERTIES COMPILE_OPTIONS "-w")
+    endif()
+
+    add_library(cyfold_vulkan_runner STATIC
+        third_party/volk/volk.c
+        src/gpu/VulkanRunner.cpp
+    )
+    add_library(CyFold::VulkanRunner ALIAS cyfold_vulkan_runner)
+    cyfold_apply_compiler_flags(cyfold_vulkan_runner)
+    target_link_libraries(cyfold_vulkan_runner PUBLIC CyFold::GpuShaders)
+    target_include_directories(cyfold_vulkan_runner
+        PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/third_party/volk
+            ${CMAKE_CURRENT_SOURCE_DIR}/third_party/vulkan-headers/include
+    )
+    target_compile_definitions(cyfold_vulkan_runner
+        PRIVATE
+            VK_NO_PROTOTYPES
+            $<$<PLATFORM_ID:Windows>:VK_USE_PLATFORM_WIN32_KHR>
+            $<$<PLATFORM_ID:Android>:VK_USE_PLATFORM_ANDROID_KHR>
+    )
+    if(UNIX AND NOT APPLE AND NOT ANDROID)
+        target_link_libraries(cyfold_vulkan_runner PRIVATE dl)
+    endif()
+    if(TARGET cyfold_compiled_shaders)
+        add_dependencies(cyfold_vulkan_runner cyfold_compiled_shaders)
+    endif()
+endif()
+
+# ---------------------------------------------------------------------------
+# Tests (opt-in)
+# ---------------------------------------------------------------------------
+if(CYFOLD_BUILD_TESTS OR CYFOLD_BUILD_GPU_TESTS)
+    enable_testing()
+
+    function(cyfold_add_test TEST_NAME SOURCE_FILE)
+        add_executable(${TEST_NAME} ${SOURCE_FILE})
+        cyfold_apply_compiler_flags(${TEST_NAME})
+        target_link_libraries(${TEST_NAME} PRIVATE CyFold::CyFold ${ARGN})
+        add_test(NAME ${TEST_NAME} COMMAND ${TEST_NAME})
+    endfunction()
+
+    if(CYFOLD_BUILD_TESTS)
+        cyfold_add_test(cyfold_contracts tests/Contracts.cpp)
+        cyfold_add_test(cyfold_fast_regression tests/FastRegression.cpp)
+        cyfold_add_test(cyfold_balanced_rans_regression tests/BalancedRansRegression.cpp)
+        cyfold_add_test(cyfold_domain_regression tests/DomainRegression.cpp)
+        cyfold_add_test(cyfold_security_fuzz_regression tests/SecurityFuzzRegression.cpp)
+        if(TARGET CyFold::CyKiveCodec)
+            cyfold_add_test(cyfold_cykive_bridge_regression tests/CyKiveBridgeRegression.cpp CyFold::CyKiveCodec)
+        endif()
+    endif()
+
+    if(CYFOLD_BUILD_GPU_TESTS)
+        cyfold_add_test(cyfold_gpu_parity_regression tests/GpuParityRegression.cpp CyFold::VulkanRunner)
+        target_compile_definitions(cyfold_gpu_parity_regression PRIVATE
+            CYFOLD_SHADER_BINARY_DIR="${_cyfold_shader_out_dir}"
+        )
+        if(TARGET cyfold_compiled_shaders)
+            add_dependencies(cyfold_gpu_parity_regression cyfold_compiled_shaders)
+        endif()
+    endif()
+endif()
+
+# ---------------------------------------------------------------------------
+# Measurements Benchmark Suite (opt-in)
+# ---------------------------------------------------------------------------
+if(CYFOLD_BUILD_MEASUREMENTS)
+    add_executable(cyfold_measurements tests/Measurements.cpp)
+    cyfold_apply_compiler_flags(cyfold_measurements)
+    target_link_libraries(cyfold_measurements PRIVATE CyFold::CyFold)
+    if(TARGET CyFold::VulkanRunner AND TARGET cyfold_compiled_shaders)
+        target_link_libraries(cyfold_measurements PRIVATE CyFold::VulkanRunner)
+        target_compile_definitions(cyfold_measurements PRIVATE
+            CYFOLD_HAS_VULKAN_RUNNER=1
+            CYFOLD_SHADER_BINARY_DIR="${_cyfold_shader_out_dir}"
+        )
+        add_dependencies(cyfold_measurements cyfold_compiled_shaders)
+    else()
+        target_compile_definitions(cyfold_measurements PRIVATE CYFOLD_HAS_VULKAN_RUNNER=0)
+    endif()
+endif()
+
+# ---------------------------------------------------------------------------
+# CLI Tool (opt-in)
+# ---------------------------------------------------------------------------
+if(CYFOLD_BUILD_CLI)
+    add_executable(cyfold_cli cli/main.cpp)
+    cyfold_apply_compiler_flags(cyfold_cli)
+    target_link_libraries(cyfold_cli PRIVATE CyFold::CyFold)
+    if(TARGET CyFold::VulkanRunner AND TARGET cyfold_compiled_shaders)
+        target_link_libraries(cyfold_cli PRIVATE CyFold::VulkanRunner)
+        target_compile_definitions(cyfold_cli PRIVATE
+            CYFOLD_HAS_VULKAN_RUNNER=1
+            CYFOLD_SHADER_BINARY_DIR="${_cyfold_shader_out_dir}"
+        )
+        add_dependencies(cyfold_cli cyfold_compiled_shaders)
+    else()
+        target_compile_definitions(cyfold_cli PRIVATE CYFOLD_HAS_VULKAN_RUNNER=0)
+    endif()
+endif()
+
+# ---------------------------------------------------------------------------
+# Examples (opt-in)
+# ---------------------------------------------------------------------------
+if(CYFOLD_BUILD_EXAMPLES)
+    foreach(EXAMPLE_NAME
+        CompressAndStreamBlocks
+        StructuredSoaCompression
+        TextureBc7RdoCompression
+        CyveylGpuDecompressHook)
+        add_executable(cyfold_example_${EXAMPLE_NAME} examples/${EXAMPLE_NAME}.cpp)
+        cyfold_apply_compiler_flags(cyfold_example_${EXAMPLE_NAME})
+        target_link_libraries(cyfold_example_${EXAMPLE_NAME} PRIVATE CyFold::CyFold)
+    endforeach()
+endif()
+
+# ---------------------------------------------------------------------------
+# Install & Package Export
+# ---------------------------------------------------------------------------
+install(TARGETS ${CYFOLD_EXPORT_TARGETS}
+    EXPORT CyFoldTargets
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+)
+
+install(DIRECTORY include/cyfold
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+)
+
+install(DIRECTORY shaders/
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/CyFold/shaders
+)
+
+install(DIRECTORY Documentation/
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/CyFold/Documentation
+)
+
+install(FILES LICENSE
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/CyFold
+)
+
+install(EXPORT CyFoldTargets
+    FILE CyFoldTargets.cmake
+    NAMESPACE CyFold::
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/CyFold
+)
+
+configure_package_config_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CyFoldConfig.cmake.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/CyFoldConfig.cmake"
+    INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/CyFold
+)
+
+write_basic_package_version_file(
+    "${CMAKE_CURRENT_BINARY_DIR}/CyFoldConfigVersion.cmake"
+    VERSION ${PROJECT_VERSION}
+    COMPATIBILITY SameMajorVersion
+)
+
+install(FILES
+    "${CMAKE_CURRENT_BINARY_DIR}/CyFoldConfig.cmake"
+    "${CMAKE_CURRENT_BINARY_DIR}/CyFoldConfigVersion.cmake"
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/SlangShaders.cmake"
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/CyFold
+)
