@@ -387,7 +387,10 @@ Status decodeRans32(
 #endif
 #if defined(CYFOLD_HAS_NEON_TU)
         case SimdBackend::Neon:
-            return decodeRans32Neon(encoded, output);
+            // Without gathers the NEON kernel does the same scalar lookups plus lane shuffles; the
+            // branch-free scalar decoder measured faster on Cortex-class cores (Quest 3: 0.38 vs
+            // 0.34 GB/s on code, 1.41 vs 1.29 GB/s on text). Output is bit-identical.
+            return decodeRans32Scalar(encoded, output);
 #endif
         default:
             return decodeRans32Scalar(encoded, output);

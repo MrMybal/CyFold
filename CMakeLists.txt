@@ -191,6 +191,11 @@ if(CYFOLD_BUILD_GPU_TESTS OR CYFOLD_BUILD_MEASUREMENTS OR CYFOLD_BUILD_CLI)
     )
     add_library(CyFold::VulkanRunner ALIAS cyfold_vulkan_runner)
     cyfold_apply_compiler_flags(cyfold_vulkan_runner)
+    if(NOT MSVC)
+        # `VkXxxInfo info{VK_STRUCTURE_TYPE_...}` is the idiomatic Vulkan initialisation (the remaining
+        # members are value-initialised); -Wextra would flag every one of them.
+        target_compile_options(cyfold_vulkan_runner PRIVATE -Wno-missing-field-initializers)
+    endif()
     target_link_libraries(cyfold_vulkan_runner PUBLIC CyFold::GpuShaders)
     target_include_directories(cyfold_vulkan_runner
         PRIVATE

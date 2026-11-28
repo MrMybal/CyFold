@@ -93,95 +93,94 @@ Status decodeRans32Neon(
     }
 
     const size_t n = output.size();
-    if (n == 0u) {
-        return Status::ok();
-    }
-    if ((parsed.flags & gpu::kRansFlagRaw) != 0u) {
-        bulkCopyBytesNeon(output.data(), parsed.wordsBase, n);
-        return Status::ok();
-    }
-    if ((parsed.flags & gpu::kRansFlagSingleSymbol) != 0u) {
-        std::memset(output.data(), parsed.singleSymbol, n);
-        return Status::ok();
-    }
-
-    alignas(16) uint32_t states[32];
-    uint32_t cursors[32];
-    uint32_t ends[32];
-    for (uint32_t l = 0u; l < 32u; ++l) {
-        states[l] = parsed.initialStates[l];
-        cursors[l] = parsed.laneWordOffsets[l];
-        ends[l] = parsed.laneWordOffsets[l] + parsed.laneWordCounts[l];
+    if (n == 0u || (parsed.flags & (gpu::kRansFlagRaw | gpu::kRansFlagSingleSymbol)) != 0u ||
+        parsed.streamBytes < 2u) {
+        return decodeRans32Scalar(encoded, output); // trivial / degenerate streams
     }
 
     uint8_t* const out = output.data();
     const uint8_t* const wordsBase = parsed.wordsBase;
     const uint32_t* const slotInfo = parsed.slotInfo;
 
+    // 8 groups of 4 lanes; state / cursor / end vectors stay in registers. NEON has no gather, so the
+    // four table lookups and word loads are scalar, but every select is branch-free (renormalisation
+    // is unpredictable, and mispredictions dominate on ARM cores).
+    uint32x4_t vS[8];
+    uint32x4_t vC[8];
+    uint32x4_t vE[8];
+    for (uint32_t g = 0u; g < 8u; ++g) {
+        vS[g] = vld1q_u32(parsed.initialStates + g * 4u);
+        vC[g] = vld1q_u32(parsed.laneWordOffsets + g * 4u);
+        vE[g] = vaddq_u32(vC[g], vld1q_u32(parsed.laneWordCounts + g * 4u));
+    }
     const uint32x4_t vMask12 = vdupq_n_u32(gpu::kRansProbScale - 1u);
-    const size_t fullRounds = n / 32u;
-    const size_t rem = n & 31u;
+    const uint32x4_t vMaskFreq = vdupq_n_u32(0xFFFu);
+    const uint32x4_t vL = vdupq_n_u32(gpu::kRansStateLowerBound);
+    uint32x4_t vUnder = vdupq_n_u32(0u);
 
+    const size_t fullRounds = n / 32u;
     for (size_t r = 0u; r < fullRounds; ++r) {
         uint8_t* const dst = out + r * 32u;
-        for (uint32_t g = 0u; g < 32u; g += 4u) {
-            uint32x4_t vState = vld1q_u32(states + g);
-            const uint32x4_t vSlot = vandq_u32(vState, vMask12);
-            alignas(16) uint32_t slots[4];
-            vst1q_u32(slots, vSlot);
+        for (uint32_t g = 0u; g < 8u; ++g) {
+            const uint32x4_t vSlot = vandq_u32(vS[g], vMask12);
+            uint32_t info[4];
+            info[0] = slotInfo[vgetq_lane_u32(vSlot, 0)];
+            info[1] = slotInfo[vgetq_lane_u32(vSlot, 1)];
+            info[2] = slotInfo[vgetq_lane_u32(vSlot, 2)];
+            info[3] = slotInfo[vgetq_lane_u32(vSlot, 3)];
+            const uint32x4_t vInfo = vld1q_u32(info);
+            dst[g * 4u + 0u] = static_cast<uint8_t>(info[0]);
+            dst[g * 4u + 1u] = static_cast<uint8_t>(info[1]);
+            dst[g * 4u + 2u] = static_cast<uint8_t>(info[2]);
+            dst[g * 4u + 3u] = static_cast<uint8_t>(info[3]);
 
-            const uint32_t i0 = slotInfo[slots[0]];
-            const uint32_t i1 = slotInfo[slots[1]];
-            const uint32_t i2 = slotInfo[slots[2]];
-            const uint32_t i3 = slotInfo[slots[3]];
-
-            dst[g + 0u] = static_cast<uint8_t>(i0 & 0xFFu);
-            dst[g + 1u] = static_cast<uint8_t>(i1 & 0xFFu);
-            dst[g + 2u] = static_cast<uint8_t>(i2 & 0xFFu);
-            dst[g + 3u] = static_cast<uint8_t>(i3 & 0xFFu);
-
-            const uint32_t infoArr[4] = {i0, i1, i2, i3};
-            const uint32x4_t vInfo = vld1q_u32(infoArr);
-            const uint32x4_t vFreq = vandq_u32(vshrq_n_u32(vInfo, 8), vMask12);
+            const uint32x4_t vFreq = vandq_u32(vshrq_n_u32(vInfo, 8), vMaskFreq);
             const uint32x4_t vCdf = vshrq_n_u32(vInfo, 20);
-            const uint32x4_t vHigh = vshrq_n_u32(vState, 12);
-            vState = vmlaq_u32(vsubq_u32(vSlot, vCdf), vFreq, vHigh);
-            vst1q_u32(states + g, vState);
+            const uint32x4_t vX = vmlaq_u32(vsubq_u32(vSlot, vCdf), vFreq, vshrq_n_u32(vS[g], 12));
 
-            for (uint32_t k = 0u; k < 4u; ++k) {
-                const uint32_t l = g + k;
-                if (states[l] < gpu::kRansStateLowerBound) {
-                    if (cursors[l] >= ends[l]) {
-                        return Status::error(ErrorCode::CorruptedStream, "Rans32 NEON lane word underflow");
-                    }
-                    const uint32_t w = readLe16Neon(wordsBase + static_cast<size_t>(cursors[l]) * 2u);
-                    ++cursors[l];
-                    states[l] = (states[l] << 16u) | w;
-                }
-            }
+            const uint32x4_t vNeed = vcltq_u32(vX, vL);           // all-ones where renormalisation is needed
+            const uint32x4_t vInRange = vcltq_u32(vC[g], vE[g]);
+            vUnder = vorrq_u32(vUnder, vbicq_u32(vNeed, vInRange)); // need && !inRange
+            const uint32x4_t vIdx = vandq_u32(vC[g], vInRange);     // exhausted lanes read word 0 (in bounds)
+            uint32_t w[4];
+            w[0] = readLe16Neon(wordsBase + static_cast<size_t>(vgetq_lane_u32(vIdx, 0)) * 2u);
+            w[1] = readLe16Neon(wordsBase + static_cast<size_t>(vgetq_lane_u32(vIdx, 1)) * 2u);
+            w[2] = readLe16Neon(wordsBase + static_cast<size_t>(vgetq_lane_u32(vIdx, 2)) * 2u);
+            w[3] = readLe16Neon(wordsBase + static_cast<size_t>(vgetq_lane_u32(vIdx, 3)) * 2u);
+            const uint32x4_t vRenormed = vorrq_u32(vshlq_n_u32(vX, 16), vld1q_u32(w));
+            vS[g] = vbslq_u32(vNeed, vRenormed, vX);
+            vC[g] = vsubq_u32(vC[g], vNeed); // need lanes are all-ones (-1) -> cursor + 1
         }
     }
+    if (vmaxvq_u32(vUnder) != 0u) {
+        return Status::error(ErrorCode::CorruptedStream, "Rans32 NEON lane word underflow");
+    }
 
-    if (rem > 0u) {
-        uint8_t* const dst = out + fullRounds * 32u;
-        for (size_t l = 0u; l < rem; ++l) {
-            uint32_t s = states[l];
-            const uint32_t slot = s & (gpu::kRansProbScale - 1u);
-            const uint32_t info = slotInfo[slot];
-            dst[l] = static_cast<uint8_t>(info & 0xFFu);
-            const uint32_t freq = (info >> 8u) & 0xFFFu;
-            const uint32_t cdf = info >> 20u;
-            s = freq * (s >> gpu::kRansProbBits) + (slot - cdf);
-            if (s < gpu::kRansStateLowerBound) {
-                if (cursors[l] >= ends[l]) {
-                    return Status::error(ErrorCode::CorruptedStream, "Rans32 NEON tail word underflow");
-                }
-                const uint32_t w = readLe16Neon(wordsBase + static_cast<size_t>(cursors[l]) * 2u);
-                ++cursors[l];
-                s = (s << 16u) | w;
+    alignas(16) uint32_t states[32];
+    alignas(16) uint32_t cursors[32];
+    alignas(16) uint32_t ends[32];
+    for (uint32_t g = 0u; g < 8u; ++g) {
+        vst1q_u32(states + g * 4u, vS[g]);
+        vst1q_u32(cursors + g * 4u, vC[g]);
+        vst1q_u32(ends + g * 4u, vE[g]);
+    }
+
+    const size_t rem = n & 31u;
+    uint8_t* const tailDst = out + fullRounds * 32u;
+    for (size_t l = 0u; l < rem; ++l) {
+        uint32_t s = states[l];
+        const uint32_t slot = s & (gpu::kRansProbScale - 1u);
+        const uint32_t inf = slotInfo[slot];
+        tailDst[l] = static_cast<uint8_t>(inf & 0xFFu);
+        s = ((inf >> 8u) & 0xFFFu) * (s >> gpu::kRansProbBits) + (slot - (inf >> 20u));
+        if (s < gpu::kRansStateLowerBound) {
+            if (cursors[l] >= ends[l]) {
+                return Status::error(ErrorCode::CorruptedStream, "Rans32 NEON tail word underflow");
             }
-            states[l] = s;
+            s = (s << 16u) | readLe16Neon(wordsBase + static_cast<size_t>(cursors[l]) * 2u);
+            ++cursors[l];
         }
+        states[l] = s;
     }
 
     for (uint32_t l = 0u; l < 32u; ++l) {
@@ -189,7 +188,6 @@ Status decodeRans32Neon(
             return Status::error(ErrorCode::CorruptedStream, "Rans32 NEON final lane state/cursor mismatch");
         }
     }
-
     return Status::ok();
 }
 

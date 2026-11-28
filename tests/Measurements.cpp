@@ -1,4 +1,5 @@
 #include <chrono>
+#include <cstdlib>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -54,6 +55,14 @@ std::vector<uint8_t> makeBc7Synthetic(size_t size) {
     return out;
 }
 
+// std::getenv without MSVC's C4996 deprecation noise.
+const char* benchEnv(const char* name) {
+#if defined(_MSC_VER)
+#pragma warning(suppress : 4996)
+#endif
+    return std::getenv(name);
+}
+
 } // namespace
 
 int main() {
@@ -69,6 +78,13 @@ int main() {
     cyfold::gpu::VulkanRunnerConfig cfg{};
     cfg.shaderSpvDir = CYFOLD_SHADER_BINARY_DIR;
     cfg.enableValidation = false; // Disable validation during timing benchmarks
+    // Tuning knobs for GPU experiments (not used by CI): CYFOLD_BENCH_SCRATCH_MB, CYFOLD_BENCH_NO_RBA.
+    if (const char* v = benchEnv("CYFOLD_BENCH_SCRATCH_MB")) {
+        cfg.maxScratchBytesPerDispatch = std::strtoull(v, nullptr, 10) * 1024ULL * 1024ULL;
+    }
+    if (benchEnv("CYFOLD_BENCH_NO_RBA") != nullptr) {
+        cfg.enableRobustBufferAccess = false;
+    }
     const bool hasGpu = runner.initialize(cfg).isOk();
 #else
     const bool hasGpu = false;
@@ -219,11 +235,26 @@ int main() {
 #if defined(CYFOLD_HAS_VULKAN_RUNNER) && CYFOLD_HAS_VULKAN_RUNNER
             std::vector<uint8_t> gpuOut;
             cyfold::gpu::GpuDecodeStats stats{};
-            (void)runner.decompressFrame(comp, gpuOut, &stats);
-            if (runner.decompressFrame(comp, gpuOut, &stats).isOk()) {
+            // Keep the GPU busy ~0.5 s first: short bursts leave it in a low power state (memory clock
+            // down to ~10%), which skews scratch-heavy shaders by up to 3x. Then take the best of 7.
+            bool ok = true;
+            const auto warmEnd = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+            while (ok && std::chrono::steady_clock::now() < warmEnd) {
+                ok = runner.decompressFrame(comp, gpuOut, &stats).isOk();
+            }
+            cyfold::gpu::GpuDecodeStats best{};
+            for (int run = 0; run < 7 && ok; ++run) {
+                ok = runner.decompressFrame(comp, gpuOut, &stats).isOk();
+                if (ok && (run == 0 || stats.gpuKernelMs < best.gpuKernelMs)) {
+                    best = stats;
+                }
+            }
+            stats = best;
+            if (ok) {
                 const bool exact = (gpuOut == *sc.data);
                 std::cout << "  " << std::left << std::setw(28) << sc.name
                           << " | blocks=" << std::setw(4) << stats.blockCount
+                          << " | dispatches=" << std::setw(2) << stats.dispatchCount
                           << " | kernel=" << std::fixed << std::setprecision(2) << std::setw(6) << stats.gpuKernelMs << " ms"
                           << " | GPU=" << std::setw(6) << stats.gpuThroughputGBps << " GB/s"
                           << " | bit-exact=" << (exact ? "YES" : "NO") << "\n";

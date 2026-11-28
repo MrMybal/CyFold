@@ -286,13 +286,7 @@ struct VulkanRunner::Impl {
             if (fence != VK_NULL_HANDLE) vkDestroyFence(dev, fence, nullptr);
             if (cmd != VK_NULL_HANDLE) vkFreeCommandBuffers(dev, impl_->commandPool, 1u, &cmd);
             if (descSet != VK_NULL_HANDLE) vkFreeDescriptorSets(dev, impl_->descriptorPool, 1u, &descSet);
-            impl_->destroyBuffer(stageIn);
-            impl_->destroyBuffer(stageOut);
-            impl_->destroyBuffer(stageErr);
-            impl_->destroyBuffer(devIn);
-            impl_->destroyBuffer(devOut);
-            impl_->destroyBuffer(devScratch);
-            impl_->destroyBuffer(devErr);
+            // Buffers belong to the runner's cache (reused by the next frame), not to the frame.
         }
         FrameResources(const FrameResources&) = delete;
         FrameResources& operator=(const FrameResources&) = delete;
@@ -304,6 +298,42 @@ struct VulkanRunner::Impl {
         VkCommandBuffer cmd = VK_NULL_HANDLE;
         VkFence fence = VK_NULL_HANDLE;
     };
+
+    // Grow-only buffer cache, one entry per role. Re-allocating hundreds of MiB of device-local
+    // scratch for every frame made kernel timings swing by 3x (first-touch residency on WDDM) and
+    // is not what a streaming engine does; frames now reuse the buffers of earlier frames.
+    enum BufferSlot : uint32_t {
+        kSlotStageIn = 0, kSlotStageOut, kSlotStageErr, kSlotDevIn, kSlotDevOut, kSlotDevScratch, kSlotDevErr, kSlotCount
+    };
+    BufferAlloc cachedBuffers[kSlotCount]{};
+
+    // Returns a cached buffer of at least `size` bytes for `slot`, (re)creating it when too small.
+    // Usage / memory flags are fixed per slot by the caller.
+    Status acquireBuffer(
+        uint32_t slot,
+        VkDeviceSize size,
+        VkBufferUsageFlags usage,
+        VkMemoryPropertyFlags memFlags,
+        bool mapMemory,
+        BufferAlloc& out) {
+        BufferAlloc& c = cachedBuffers[slot];
+        const VkDeviceSize needed = std::max<VkDeviceSize>(16u, (size + 3u) & ~VkDeviceSize{3u});
+        if (c.buffer == VK_NULL_HANDLE || c.size < needed) {
+            destroyBuffer(c);
+            Status st = createBuffer(needed, usage, memFlags, mapMemory, c);
+            if (!st.isOk()) {
+                return st;
+            }
+        }
+        out = c;
+        return Status::ok();
+    }
+
+    void releaseCachedBuffers() noexcept {
+        for (BufferAlloc& b : cachedBuffers) {
+            destroyBuffer(b);
+        }
+    }
 
     // Marks the device as lost on VK_ERROR_DEVICE_LOST (all later decodes fail fast).
     void noteResult(VkResult r) noexcept {
@@ -698,6 +728,7 @@ void VulkanRunner::shutdown() noexcept {
     }
     if (impl_->device != VK_NULL_HANDLE) {
         (void)vkDeviceWaitIdle(impl_->device);
+        impl_->releaseCachedBuffers();
         for (VkPipeline& p : impl_->pipelines) {
             if (p != VK_NULL_HANDLE) {
                 vkDestroyPipeline(impl_->device, p, nullptr);
@@ -830,36 +861,44 @@ Status VulkanRunner::decompressFrame(
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     const VkMemoryPropertyFlags devFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
 
-    Status st = impl_->createBuffer(plan.requiredInputBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, hostFlags, true, res.stageIn);
-    if (!st.isOk()) return st;
-    st = impl_->createBuffer(plan.requiredOutputBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, hostFlags, true, res.stageOut);
-    if (!st.isOk()) return st;
-    st = impl_->createBuffer(plan.requiredErrorFlagBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, hostFlags, true, res.stageErr);
-    if (!st.isOk()) return st;
+    // Exact (4-byte aligned) sizes of this frame; cached buffers may be larger.
+    auto aligned = [](uint64_t v) -> VkDeviceSize { return std::max<VkDeviceSize>(16u, (v + 3u) & ~uint64_t{3u}); };
+    const VkDeviceSize inBytes = aligned(plan.requiredInputBytes);
+    const VkDeviceSize outBytes = aligned(plan.requiredOutputBytes);
+    const VkDeviceSize scratchBytes = aligned(plan.requiredScratchBytes);
+    const VkDeviceSize errBytes = aligned(plan.requiredErrorFlagBytes);
 
-    st = impl_->createBuffer(
-        plan.requiredInputBytes,
+    using Slot = Impl::BufferSlot;
+    Status st = impl_->acquireBuffer(Slot::kSlotStageIn, inBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, hostFlags, true, res.stageIn);
+    if (!st.isOk()) return st;
+    st = impl_->acquireBuffer(Slot::kSlotStageOut, outBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, hostFlags, true, res.stageOut);
+    if (!st.isOk()) return st;
+    st = impl_->acquireBuffer(Slot::kSlotStageErr, errBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, hostFlags, true, res.stageErr);
+    if (!st.isOk()) return st;
+    st = impl_->acquireBuffer(
+        Slot::kSlotDevIn, inBytes,
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
         devFlags, false, res.devIn);
     if (!st.isOk()) return st;
-    st = impl_->createBuffer(
-        plan.requiredOutputBytes,
+    st = impl_->acquireBuffer(
+        Slot::kSlotDevOut, outBytes,
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
         devFlags, false, res.devOut);
     if (!st.isOk()) return st;
-    st = impl_->createBuffer(
-        plan.requiredScratchBytes,
+    st = impl_->acquireBuffer(
+        Slot::kSlotDevScratch, scratchBytes,
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
         devFlags, false, res.devScratch);
     if (!st.isOk()) return st;
-    st = impl_->createBuffer(
-        plan.requiredErrorFlagBytes,
+    st = impl_->acquireBuffer(
+        Slot::kSlotDevErr, errBytes,
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
         devFlags, false, res.devErr);
     if (!st.isOk()) return st;
 
     // Upload compressed frame bytes into staging input (zero padding up to the 4-byte aligned size)
-    std::memset(res.stageIn.mapped, 0, static_cast<size_t>(res.stageIn.size));
+    std::memset(static_cast<uint8_t*>(res.stageIn.mapped) + compressedFrame.size(), 0,
+                static_cast<size_t>(inBytes - compressedFrame.size()));
     std::memcpy(res.stageIn.mapped, compressedFrame.data(), compressedFrame.size());
 
     VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
@@ -872,13 +911,13 @@ Status VulkanRunner::decompressFrame(
         return vkError("vkAllocateDescriptorSets", r);
     }
 
-    // Descriptor ranges are exactly the buffer sizes: the shaders read them back with
-    // GetDimensions() and bound-check every access against them.
+    // Descriptor ranges are this frame's exact sizes (cached buffers may be larger): the shaders
+    // read them back with GetDimensions() and bound-check every access against them.
     VkDescriptorBufferInfo bufInfos[4] = {
-        {res.devIn.buffer, 0u, res.devIn.size},
-        {res.devOut.buffer, 0u, res.devOut.size},
-        {res.devScratch.buffer, 0u, res.devScratch.size},
-        {res.devErr.buffer, 0u, res.devErr.size},
+        {res.devIn.buffer, 0u, inBytes},
+        {res.devOut.buffer, 0u, outBytes},
+        {res.devScratch.buffer, 0u, scratchBytes},
+        {res.devErr.buffer, 0u, errBytes},
     };
     VkWriteDescriptorSet writes[4]{};
     for (uint32_t i = 0u; i < 4u; ++i) {
@@ -922,10 +961,10 @@ Status VulkanRunner::decompressFrame(
         vkCmdResetQueryPool(cmd, impl_->queryPool, 0u, 2u);
     }
 
-    VkBufferCopy uploadCopy{0u, 0u, res.devIn.size};
+    VkBufferCopy uploadCopy{0u, 0u, inBytes};
     vkCmdCopyBuffer(cmd, res.stageIn.buffer, res.devIn.buffer, 1u, &uploadCopy);
-    vkCmdFillBuffer(cmd, res.devErr.buffer, 0u, VK_WHOLE_SIZE, plan.errorFlagClearValue);
-    vkCmdFillBuffer(cmd, res.devOut.buffer, 0u, VK_WHOLE_SIZE, 0u);
+    vkCmdFillBuffer(cmd, res.devErr.buffer, 0u, errBytes, plan.errorFlagClearValue);
+    vkCmdFillBuffer(cmd, res.devOut.buffer, 0u, outBytes, 0u);
 
     memoryBarrier(
         cmd,
@@ -969,9 +1008,9 @@ Status VulkanRunner::decompressFrame(
         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
         VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
 
-    VkBufferCopy outCopy{0u, 0u, res.devOut.size};
+    VkBufferCopy outCopy{0u, 0u, outBytes};
     vkCmdCopyBuffer(cmd, res.devOut.buffer, res.stageOut.buffer, 1u, &outCopy);
-    VkBufferCopy errCopy{0u, 0u, res.devErr.size};
+    VkBufferCopy errCopy{0u, 0u, errBytes};
     vkCmdCopyBuffer(cmd, res.devErr.buffer, res.stageErr.buffer, 1u, &errCopy);
 
     // Make the transfer writes available to host reads of the mapped staging buffers.

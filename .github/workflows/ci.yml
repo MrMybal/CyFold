@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux ${{ matrix.compiler }} ${{ matrix.config }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { compiler: gcc,   cc: gcc,   cxx: g++,     config: Release, sanitize: OFF }
+          - { compiler: gcc,   cc: gcc,   cxx: g++,     config: Debug,   sanitize: ON }
+          - { compiler: clang, cc: clang, cxx: clang++, config: Release, sanitize: OFF }
+          - { compiler: clang, cc: clang, cxx: clang++, config: Debug,   sanitize: ON }
+    env:
+      CC: ${{ matrix.cc }}
+      CXX: ${{ matrix.cxx }}
+      # Any UBSan report fails the test; leaks are reported by LeakSanitizer.
+      UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+      ASAN_OPTIONS: detect_leaks=1
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=${{ matrix.config }}
+          -DCYFOLD_BUILD_TESTS=ON -DCYFOLD_BUILD_EXAMPLES=ON -DCYFOLD_BUILD_CLI=ON
+          -DCYFOLD_BUILD_CYKIVE_BRIDGE=OFF
+          -DCYFOLD_SANITIZE_ADDRESS=${{ matrix.sanitize }}
+          -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+      - name: SIMD policy
+        run: python3 scripts/verify_simd.py
+
+  windows:
+    name: Windows MSVC Release
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake --preset windows-msvc-release -DCYFOLD_BUILD_CYKIVE_BRIDGE=OFF -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+      - name: Build
+        run: cmake --build --preset windows-msvc-release
+      - name: Test
+        run: ctest --preset windows-msvc-release --output-on-failure
+
+  android:
+    name: Android arm64-v8a cross-compile
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Build Core + tests (NEON)
+        # The runner image ships an Android NDK; tests are built but cannot run without a device.
+        run: python3 scripts/build_android.py --ndk "$ANDROID_NDK_LATEST_HOME" --tests

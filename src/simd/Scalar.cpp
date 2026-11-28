@@ -22,6 +22,41 @@ inline uint32_t readLe32Scalar(const uint8_t* p) noexcept {
            (static_cast<uint32_t>(p[3]) << 24u);
 }
 
+// Exact, branchy reference decoder (used when the stream holds no renormalisation word at all).
+Status decodeRans32ScalarChecked(const Rans32ParsedHeader& parsed, std::span<uint8_t> output) {
+    uint32_t states[32];
+    uint32_t cursors[32];
+    uint32_t ends[32];
+    for (uint32_t l = 0u; l < 32u; ++l) {
+        states[l] = parsed.initialStates[l];
+        cursors[l] = parsed.laneWordOffsets[l];
+        ends[l] = parsed.laneWordOffsets[l] + parsed.laneWordCounts[l];
+    }
+    const size_t n = output.size();
+    for (size_t i = 0u; i < n; ++i) {
+        const uint32_t l = static_cast<uint32_t>(i & 31u);
+        uint32_t s = states[l];
+        const uint32_t slot = s & (gpu::kRansProbScale - 1u);
+        const uint32_t info = parsed.slotInfo[slot];
+        output[i] = static_cast<uint8_t>(info & 0xFFu);
+        s = ((info >> 8u) & 0xFFFu) * (s >> gpu::kRansProbBits) + (slot - (info >> 20u));
+        if (s < gpu::kRansStateLowerBound) {
+            if (cursors[l] >= ends[l]) {
+                return Status::error(ErrorCode::CorruptedStream, "Rans32 lane word underflow");
+            }
+            s = (s << 16u) | readLe16Scalar(parsed.wordsBase + static_cast<size_t>(cursors[l]) * 2u);
+            ++cursors[l];
+        }
+        states[l] = s;
+    }
+    for (uint32_t l = 0u; l < 32u; ++l) {
+        if (cursors[l] != ends[l] || states[l] != gpu::kRansStateLowerBound) {
+            return Status::error(ErrorCode::CorruptedStream, "Rans32 final lane state/cursor mismatch");
+        }
+    }
+    return Status::ok();
+}
+
 } // namespace
 
 void bulkCopyBytesScalar(void* dst, const void* src, size_t bytes) noexcept {
@@ -185,6 +220,11 @@ Status decodeRans32Scalar(
         std::memset(output.data(), parsed.singleSymbol, n);
         return Status::ok();
     }
+    if (parsed.streamBytes < 2u) {
+        // No renormalisation word at all: a valid stream never renormalises here, so use the exact
+        // checked path (keeps the branch-free loop below free of a "no readable word" special case).
+        return decodeRans32ScalarChecked(parsed, output);
+    }
 
     uint32_t states[32];
     uint32_t cursors[32];
@@ -199,57 +239,43 @@ Status decodeRans32Scalar(
     const uint8_t* const wordsBase = parsed.wordsBase;
     const uint32_t* const slotInfo = parsed.slotInfo;
 
-    const size_t fullRounds = n / 32u;
-    const size_t rem = n & 31u;
+    // Branch-free renormalisation: whether a lane needs a word is data-dependent and close to
+    // random, so a branch mispredicts constantly (dominant cost on ARM cores). The word is always
+    // loaded (from index 0 when the lane is exhausted, which is in bounds since streamBytes >= 2)
+    // and selected; an underflow is recorded and reported after the loop.
+    uint32_t underflow = 0u;
+    auto step = [&](uint32_t l, uint8_t* dst) {
+        const uint32_t s = states[l];
+        const uint32_t slot = s & (gpu::kRansProbScale - 1u);
+        const uint32_t info = slotInfo[slot];
+        *dst = static_cast<uint8_t>(info);
+        const uint32_t x = ((info >> 8u) & 0xFFFu) * (s >> gpu::kRansProbBits) + (slot - (info >> 20u));
+        const uint32_t need = x < gpu::kRansStateLowerBound ? 1u : 0u;
+        const uint32_t cur = cursors[l];
+        const uint32_t inRange = cur < ends[l] ? 1u : 0u;
+        underflow |= need & (inRange ^ 1u);
+        const uint32_t idx = inRange != 0u ? cur : 0u;
+        const uint32_t w = readLe16Scalar(wordsBase + static_cast<size_t>(idx) * 2u);
+        states[l] = need != 0u ? ((x << 16u) | w) : x;
+        cursors[l] = cur + need;
+    };
 
+    const size_t fullRounds = n / 32u;
     for (size_t r = 0u; r < fullRounds; ++r) {
         uint8_t* const dst = out + r * 32u;
         for (uint32_t l = 0u; l < 32u; ++l) {
-            uint32_t s = states[l];
-            const uint32_t slot = s & (gpu::kRansProbScale - 1u);
-            const uint32_t info = slotInfo[slot];
-            const uint32_t sym = info & 0xFFu;
-            const uint32_t freq = (info >> 8u) & 0xFFFu;
-            const uint32_t cdf = info >> 20u;
-
-            dst[l] = static_cast<uint8_t>(sym);
-            s = freq * (s >> gpu::kRansProbBits) + (slot - cdf);
-            if (s < gpu::kRansStateLowerBound) {
-                if (cursors[l] >= ends[l]) {
-                    return Status::error(ErrorCode::CorruptedStream, "Rans32 lane word underflow");
-                }
-                const uint32_t w = readLe16Scalar(wordsBase + static_cast<size_t>(cursors[l]) * 2u);
-                ++cursors[l];
-                s = (s << 16u) | w;
-            }
-            states[l] = s;
+            step(l, dst + l);
         }
     }
-
-    if (rem > 0u) {
-        uint8_t* const dst = out + fullRounds * 32u;
-        for (size_t l = 0u; l < rem; ++l) {
-            uint32_t s = states[l];
-            const uint32_t slot = s & (gpu::kRansProbScale - 1u);
-            const uint32_t info = slotInfo[slot];
-            const uint32_t sym = info & 0xFFu;
-            const uint32_t freq = (info >> 8u) & 0xFFFu;
-            const uint32_t cdf = info >> 20u;
-
-            dst[l] = static_cast<uint8_t>(sym);
-            s = freq * (s >> gpu::kRansProbBits) + (slot - cdf);
-            if (s < gpu::kRansStateLowerBound) {
-                if (cursors[l] >= ends[l]) {
-                    return Status::error(ErrorCode::CorruptedStream, "Rans32 tail lane word underflow");
-                }
-                const uint32_t w = readLe16Scalar(wordsBase + static_cast<size_t>(cursors[l]) * 2u);
-                ++cursors[l];
-                s = (s << 16u) | w;
-            }
-            states[l] = s;
-        }
+    const size_t rem = n & 31u;
+    uint8_t* const tailDst = out + fullRounds * 32u;
+    for (size_t l = 0u; l < rem; ++l) {
+        step(static_cast<uint32_t>(l), tailDst + l);
     }
 
+    if (underflow != 0u) {
+        return Status::error(ErrorCode::CorruptedStream, "Rans32 lane word underflow");
+    }
     for (uint32_t l = 0u; l < 32u; ++l) {
         if (cursors[l] != ends[l] || states[l] != gpu::kRansStateLowerBound) {
             return Status::error(ErrorCode::CorruptedStream, "Rans32 final lane state/cursor mismatch");
