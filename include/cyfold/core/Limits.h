@@ -13,6 +13,15 @@ struct DecodeLimits {
     bool verifyHeaderChecksum = true;
     bool verifyFrameChecksum = true;
     bool verifyBlockChecksums = true;
+
+    // Preset for runtime streaming of trusted, already-verified packages (e.g. game asset packs):
+    // keeps per-block checksums (parallel, catches storage corruption) but skips the whole-frame
+    // XXH64, which is a serial pass over all decoded bytes.
+    [[nodiscard]] static constexpr DecodeLimits streaming() noexcept {
+        DecodeLimits l{};
+        l.verifyFrameChecksum = false;
+        return l;
+    }
 };
 
 } // namespace cyfold

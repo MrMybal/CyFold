@@ -1,5 +1,8 @@
 #include "cyfold/gpu/GpuDispatchDesc.h"
 
+#include <algorithm>
+#include <array>
+
 #include "cyfold/codec/FrameCodec.h"
 
 namespace cyfold {
@@ -10,61 +13,133 @@ inline uint64_t alignUp4U64(uint64_t v) noexcept {
     return (v + 3ULL) & ~3ULL;
 }
 
+// Largest 4-byte aligned size the 32-bit shader address arithmetic can handle.
+constexpr uint64_t kGpuMaxAddressableBytes = 0xFFFFFFFCULL;
+
+struct ShaderBlockRange {
+    uint32_t first = UINT32_MAX;
+    uint32_t last = 0u;
+    uint32_t count = 0u;
+};
+
 } // namespace
 
 Result<GpuDispatchPlan> buildGpuDispatchPlan(
     std::span<const uint8_t> compressedFrame,
-    const DecodeLimits& limits) noexcept {
+    const DecodeLimits& limits,
+    const GpuPlanOptions& options) noexcept {
     auto infoRes = inspectFrame(compressedFrame, limits);
     if (!infoRes.isOk()) {
         return infoRes.status();
     }
-    const FrameInfo& info = infoRes.value();
+    return buildGpuDispatchPlanFromInfo(compressedFrame, infoRes.value(), options);
+}
 
-    // Select the minimal shader capable of decoding all blocks in this frame.
-    GpuDecodeShader shader = GpuDecodeShader::DecodeFast;
-    bool needsScratch = false;
-    for (const auto& blk : info.blocks) {
-        const uint32_t mode = blk.blockCodecMode & 0xFFu;
-        if (mode == gpu::kBlockModeTexture) {
-            shader = GpuDecodeShader::DecodeTexture;
-            needsScratch = true;
-            break;
+Result<GpuDispatchPlan> buildGpuDispatchPlanFromInfo(
+    std::span<const uint8_t> compressedFrame,
+    const FrameInfo& info,
+    const GpuPlanOptions& options) noexcept {
+    if (info.blocks.size() != static_cast<size_t>(info.blockCount)) {
+        return Status::error(ErrorCode::InvalidArgument, "FrameInfo block directory size != blockCount");
+    }
+    // The shaders use 32-bit byte addresses (DispatchDesc is 32-bit).
+    if (static_cast<uint64_t>(compressedFrame.size()) > kGpuMaxAddressableBytes) {
+        return Status::error(ErrorCode::LimitExceeded, "GPU decode supports compressed frames up to 4 GiB");
+    }
+    if (info.uncompressedSize > kGpuMaxAddressableBytes) {
+        return Status::error(ErrorCode::LimitExceeded, "GPU decode supports uncompressed frames up to 4 GiB");
+    }
+    if ((info.directoryOffset & 3u) != 0u) {
+        return Status::error(ErrorCode::CorruptedHeader, "GPU decode requires a 4-byte aligned BlockDirectory");
+    }
+
+    std::array<ShaderBlockRange, kGpuDecodeShaderCount> ranges{};
+    for (uint32_t i = 0u; i < info.blockCount; ++i) {
+        const gpu::BlockDesc& b = info.blocks[i];
+        if (b.compressedOffsetHi != 0u || b.uncompressedOffsetHi != 0u) {
+            return Status::error(ErrorCode::LimitExceeded, "GPU decode requires 32-bit block offsets");
         }
-        if (mode == gpu::kBlockModeStructured) {
-            shader = GpuDecodeShader::DecodeStructured;
-            needsScratch = true;
-        } else if (mode == gpu::kBlockModeBalanced && shader == GpuDecodeShader::DecodeFast) {
-            shader = GpuDecodeShader::DecodeRans32;
-            needsScratch = true;
+        // Word stores need aligned destinations; otherwise two workgroups would share an output word.
+        if ((b.uncompressedOffsetLo & 3u) != 0u) {
+            return Status::error(
+                ErrorCode::CorruptedHeader,
+                "GPU decode requires 4-byte aligned block output offsets (non-final blocks must be blockSize)");
+        }
+        const GpuDecodeShader shader = gpuDecodeShaderForBlockMode(b.blockCodecMode & 0xFFu);
+        ShaderBlockRange& r = ranges[static_cast<size_t>(shader)];
+        r.first = std::min(r.first, i);
+        r.last = std::max(r.last, i);
+        ++r.count;
+    }
+
+    const uint32_t maxGroups = std::max(1u, options.maxGroupsPerDispatch);
+    uint64_t scratchGroups64 = options.maxScratchBytesPerDispatch / kGpuScratchBytesPerBlock;
+    // Keep (groupId.x + 1) * stride and the scratch buffer size inside 32-bit shader arithmetic.
+    scratchGroups64 = std::min<uint64_t>(scratchGroups64, kGpuMaxAddressableBytes / kGpuScratchBytesPerBlock);
+    scratchGroups64 = std::min<uint64_t>(scratchGroups64, maxGroups);
+    const uint32_t scratchGroups = static_cast<uint32_t>(scratchGroups64);
+
+    GpuDispatchPlan plan{};
+    plan.blockCount = info.blockCount;
+    plan.errorFlagClearValue = kGpuErrorFlagNotDecoded;
+    plan.exactUncompressedBytes = info.uncompressedSize;
+    plan.requiredInputBytes = alignUp4U64(std::max<uint64_t>(4ULL, compressedFrame.size()));
+    plan.requiredOutputBytes = alignUp4U64(std::max<uint64_t>(4ULL, info.uncompressedSize));
+    plan.requiredErrorFlagBytes = static_cast<uint64_t>(std::max(1u, info.blockCount)) * sizeof(uint32_t);
+    plan.requiredScratchBytes = 16ULL;
+
+    uint32_t primaryCount = 0u;
+    for (uint32_t s = 0u; s < kGpuDecodeShaderCount; ++s) {
+        const ShaderBlockRange& r = ranges[s];
+        if (r.count == 0u) {
+            continue;
+        }
+        const auto shader = static_cast<GpuDecodeShader>(s);
+        const bool usesScratch = gpuDecodeShaderUsesScratch(shader);
+        const uint32_t groupsPerDispatch = usesScratch ? scratchGroups : maxGroups;
+        if (groupsPerDispatch == 0u) {
+            return Status::error(
+                ErrorCode::LimitExceeded,
+                "GPU scratch budget per dispatch is smaller than one workgroup's scratch");
+        }
+        if (r.count > primaryCount) {
+            primaryCount = r.count;
+            plan.primaryShader = shader;
+        }
+
+        for (uint64_t start = r.first; start <= r.last; start += groupsPerDispatch) {
+            const uint32_t groups =
+                static_cast<uint32_t>(std::min<uint64_t>(groupsPerDispatch, static_cast<uint64_t>(r.last) + 1ULL - start));
+            GpuDispatch d{};
+            d.shader = shader;
+            d.usesScratch = usesScratch;
+            d.groupCountX = groups;
+            d.groupCountY = 1u;
+            d.groupCountZ = 1u;
+            d.pushConstants.blockCount = info.blockCount;
+            d.pushConstants.firstBlockIndex = static_cast<uint32_t>(start);
+            d.pushConstants.frameByteSize = static_cast<uint32_t>(compressedFrame.size());
+            d.pushConstants.outputByteSize = static_cast<uint32_t>(info.uncompressedSize);
+            d.pushConstants.directoryOffset = info.directoryOffset;
+            d.pushConstants.scratchStrideBytes = usesScratch ? kGpuScratchBytesPerBlock : 0u;
+            d.pushConstants.flags = info.flags;
+            d.pushConstants.reserved = 0u;
+            if (usesScratch) {
+                plan.requiredScratchBytes = std::max<uint64_t>(
+                    plan.requiredScratchBytes, static_cast<uint64_t>(groups) * kGpuScratchBytesPerBlock);
+            }
+            plan.dispatches.push_back(d);
         }
     }
 
-    // 4 x 64 KB = 256 KB per block for rANS sub-streams + filter staging (zero shared memory overflow).
-    constexpr uint32_t kScratchStrideBytes = 262144u;
-
-    GpuDispatchPlan plan{};
-    plan.shader = shader;
-    plan.groupCountX = info.blockCount;
-    plan.groupCountY = 1u;
-    plan.groupCountZ = 1u;
-    plan.exactUncompressedBytes = info.uncompressedSize;
-    plan.requiredInputBytes = alignUp4U64(std::max<size_t>(4u, compressedFrame.size()));
-    plan.requiredOutputBytes = alignUp4U64(std::max<uint64_t>(4ULL, info.uncompressedSize));
-    plan.requiredScratchBytes =
-        needsScratch ? (static_cast<uint64_t>(std::max(1u, info.blockCount)) * kScratchStrideBytes)
-                     : 16ULL;
-    plan.requiredErrorFlagBytes = static_cast<uint64_t>(std::max(1u, info.blockCount)) * sizeof(uint32_t);
-
-    plan.pushConstants.blockCount = info.blockCount;
-    plan.pushConstants.firstBlockIndex = 0u;
-    plan.pushConstants.frameByteSize = static_cast<uint32_t>(compressedFrame.size());
-    plan.pushConstants.outputByteSize = static_cast<uint32_t>(info.uncompressedSize);
-    plan.pushConstants.directoryOffset = info.directoryOffset;
-    plan.pushConstants.scratchStrideBytes = needsScratch ? kScratchStrideBytes : 0u;
-    plan.pushConstants.flags = info.flags;
-    plan.pushConstants.reserved = 0u;
-
+    if (!plan.dispatches.empty()) {
+        const GpuDispatch& front = plan.dispatches.front();
+        plan.shader = front.shader;
+        plan.pushConstants = front.pushConstants;
+        plan.groupCountX = front.groupCountX;
+        plan.groupCountY = front.groupCountY;
+        plan.groupCountZ = front.groupCountZ;
+    }
     return plan;
 }
 

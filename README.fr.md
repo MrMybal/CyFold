@@ -32,10 +32,11 @@ CyFold découpe l’entrée en blocs indépendants de 16, 32 ou 64 Kio. Restaure
 | `Balanced` | Ressources générales et métadonnées | LZ77 avec offsets répétés et rANS entrelacé sur 32 voies |
 | `Structured` | Tableaux numériques, attributs SoA et indices | ByteShuffle, DeltaZigZag et BitPackRle |
 | `Texture` | Blocs BC1/BC4/BC5/BC7/ASTC existants | Séparation de flux et RDO hors ligne facultatif |
+| `Auto` | Paquets de ressources mixtes | Choix par bloc entre brut, Fast, Balanced et Structured, selon la vitesse de décompression |
 
 Les variantes CPU comprennent scalar, SSE2, AVX2, AVX-512 et NEON ARM64 selon le matériel ; SVE est réservé. Les décodeurs reconstruisent des octets identiques entre variantes. Le RDO des textures est un prétraitement avec perte explicite : utilisez `rdoLambda = 0` pour préserver les octets d’entrée.
 
-XXH64 détecte les corruptions, `DecodeLimits` borne les ressources décompressées et l’assemblage des blocs conserve un résultat déterministe quel que soit le nombre de tâches. Taux et débits dépendent des données et du matériel.
+XXH64 détecte les corruptions, `DecodeLimits` borne les ressources décompressées et l’assemblage des blocs conserve un résultat déterministe quel que soit le nombre de tâches et la plateforme. Pour le streaming, analysez une seule fois le répertoire d’une trame, puis décompressez n’importe quel bloc à partir de ses seuls octets de charge, sur n’importe quel fil et sans allocation sur le tas par bloc. Taux et débits dépendent des données et du matériel.
 
 ---
 

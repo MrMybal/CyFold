@@ -1,5 +1,7 @@
 #pragma once
 
+#include "cyfold/core/SimdConfig.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <string_view>
@@ -12,6 +14,9 @@ struct CpuFeatures {
     bool avx512 = false;
     bool neon = false;
     bool sve = false;
+    // True when 512-bit gathers are slower than two 256-bit gathers (AMD Zen 4 executes them
+    // double-pumped). The AVX-512 backend then routes gather-bound kernels (rANS) to AVX2 code.
+    bool slowGather512 = false;
 };
 
 enum class SimdBackend : uint8_t {

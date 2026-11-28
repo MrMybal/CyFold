@@ -64,12 +64,18 @@ list(APPEND _cyveyl_shader_includes
 ```
 
 Runtime GPU streaming flow inside `Cyveyl::StreamingManager`:
-1. Call `cyfold::buildGpuDispatchPlan(compressedFrame)` on CPU. It validates the frame directory in O(blockCount) and allocates the parsed block directory.
+1. Call `cyfold::buildGpuDispatchPlan(compressedFrame, limits, planOptions)` on CPU (or `buildGpuDispatchPlanFromInfo` with an already parsed `FrameInfo`). Set `GpuPlanOptions` from the device limits (`maxComputeWorkGroupCount[0]`, `maxStorageBufferRange`, scratch budget).
 2. DMA-upload raw `.cyfold` bytes into a `VK_BUFFER_USAGE_STORAGE_BUFFER_BIT` VRAM buffer (`plan.requiredInputBytes`).
-3. Bind the 4 storage buffers (Set 0, Bindings `0..3`: `gCompressed`, `gOutput`, `gScratch`, `gErrorFlags`), bind the compute pipeline for `plan.shader` (`DecodeFast`, `DecodeRans32`, `DecodeStructured`, or `DecodeTexture`), push `plan.pushConstants` (32 bytes, `VK_SHADER_STAGE_COMPUTE_BIT`), and invoke:
+3. Bind the 4 storage buffers (Set 0, Bindings `0..3`: `gCompressed`, `gOutput`, `gScratch`, `gErrorFlags`). Fill `gErrorFlags` with `plan.errorFlagClearValue` (`0xFFFFFFFF`). Then execute **every** entry of `plan.dispatches` in order: blocks are routed to the shader owning their storage mode (a frame may need several shaders, e.g. `Profile::Auto`), and large frames are split to respect the plan options:
    ```cpp
-   vkCmdDispatch(cmd, plan.groupCountX, plan.groupCountY, plan.groupCountZ);
+   for (const cyfold::GpuDispatch& d : plan.dispatches) {
+       vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines[size_t(d.shader)]);
+       vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 32, &d.pushConstants);
+       vkCmdDispatch(cmd, d.groupCountX, d.groupCountY, d.groupCountZ);
+       if (d.usesScratch) { /* compute -> compute memory barrier: scratch is shared between dispatches */ }
+   }
    ```
+   The legacy `plan.shader` / `plan.groupCountX` fields only describe `plan.dispatches.front()`. Any error flag left non-zero (including `0xFFFFFFFF`) means that block's output must not be consumed. The shaders do not compute XXH64: verify checksums on the decoded bytes if the input is untrusted.
 4. Insert a `VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT` -> consumer stage barrier (`COMPUTE` / `VERTEX_SHADER` / `TRANSFER` for `vkCmdCopyBufferToImage` on BCn textures).
 5. **Bit-exactness guarantee**: VRAM bytes produced by `DecodeFast` / `DecodeRans32` / `DecodeStructured` / `DecodeTexture` are **bit-for-bit identical** to `cyfold::decompress()`.
 
@@ -85,6 +91,7 @@ Recommended profiles per `Cyprisme` data stream:
 | Monotonic / delta-correlated triangle & meshlet indices | `Profile::Structured` | `structuredStride = 4`, `DeltaZigZag \| BitPackRle` or `Auto` | Up to 10–75× smaller |
 | General `.cyprisme` metadata / DAG cut tables | `Profile::Balanced` | `level = 5` (runtime) or `level = 8..9` (offline cooking) | Optimal Parser + 32-way rANS |
 | BC1 / BC4 / BC5 / BC7 / ASTC textures | `Profile::Texture` | `rdoLambda = 0.0f` (lossless) or `0.5f..1.5f` (offline cook RDO) | Direct VRAM reassembly via `DecodeTexture.slang` |
-| Ultra-fast runtime streaming / snapshots | `Profile::Fast` | `level = 1..3`, `blockSize = 65536` | > 4.7 GB/s multi-thread CPU / > 2.4 GB/s GPU decode |
+| Ultra-fast runtime streaming / snapshots | `Profile::Fast` | `level = 1..3`, `blockSize = 65536`, `minSavingsPercent = 5` | ~1.7–2.2 GB/s per CPU core on real code/text, scales with cores |
+| Mixed / unknown asset packs | `Profile::Auto` | `level = 5..6`, `minSavingsPercent = 5` | Per-block raw / Fast / Balanced / Structured choice weighing decode speed |
 
-Every `.cyfold` frame supports selected-block decoding via `cyfold::decompressBlock(frame, blockIndex, out)` without decompressing unrelated payloads. Each call still validates the frame directory in O(blockCount).
+Every `.cyfold` frame supports selected-block decoding without decompressing unrelated payloads. For streaming, parse the directory once (`frameDirectoryBytes` + `inspectFrameDirectory`, from the first bytes of the file only) and decode each block from its own payload bytes with `cyfold::decodeBlock(info, i, payload, out)` on any worker thread. Whole frames decode in parallel with `decompressToBuffer(frame, out, cyfold::DecodeLimits::streaming(), jobSystem)`.

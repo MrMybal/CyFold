@@ -49,6 +49,9 @@ function(cyfold_apply_compiler_flags TARGET_NAME)
             -Wconversion
             -Wsign-conversion
             -fno-fast-math
+            # GCC/Clang contract a*b+c into FMA by default on targets that have it (ARM64, x86 with
+            # -mfma), which would make float-based encoder heuristics (texture RDO) platform-dependent.
+            -ffp-contract=off
         )
         if(CYFOLD_SANITIZE_ADDRESS)
             target_compile_options(${TARGET_NAME} PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer)
@@ -63,6 +66,7 @@ endfunction()
 add_library(cyfold_core STATIC
     src/core/Cpu.cpp
     src/core/JobSystem.cpp
+    src/core/Scratch.cpp
     src/codec/FrameCodec.cpp
     src/codec/FastCodec.cpp
     src/codec/Rans32.cpp
@@ -226,6 +230,7 @@ if(CYFOLD_BUILD_TESTS OR CYFOLD_BUILD_GPU_TESTS)
         cyfold_add_test(cyfold_balanced_rans_regression tests/BalancedRansRegression.cpp)
         cyfold_add_test(cyfold_domain_regression tests/DomainRegression.cpp)
         cyfold_add_test(cyfold_security_fuzz_regression tests/SecurityFuzzRegression.cpp)
+        cyfold_add_test(cyfold_runtime_regression tests/RuntimeRegression.cpp)
         if(TARGET CyFold::CyKiveCodec)
             cyfold_add_test(cyfold_cykive_bridge_regression tests/CyKiveBridgeRegression.cpp CyFold::CyKiveCodec)
         endif()

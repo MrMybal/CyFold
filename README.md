@@ -32,10 +32,11 @@ CyFold splits input into independent 16, 32 or 64 KiB blocks. Restore a complete
 | `Balanced` | General assets and metadata | LZ77 with repeat offsets and 32-way interleaved rANS |
 | `Structured` | Numerical arrays, SoA attributes and indices | ByteShuffle, DeltaZigZag and BitPackRle |
 | `Texture` | Existing BC1/BC4/BC5/BC7/ASTC blocks | Stream splitting with optional offline RDO |
+| `Auto` | Mixed asset packs | Per-block choice of raw, Fast, Balanced or Structured, weighing decode speed |
 
 CPU backends include scalar, SSE2, AVX2, AVX-512 and ARM64 NEON where supported; SVE is reserved. Decoders reconstruct identical bytes across backends. Texture RDO is an explicit lossy preprocessing option: use `rdoLambda = 0` to preserve input texture bytes.
 
-XXH64 detects corruption, `DecodeLimits` bounds decoded resources, and independent block assembly keeps compression deterministic across worker counts. Ratios and throughput depend on the data and hardware.
+XXH64 detects corruption, `DecodeLimits` bounds decoded resources, and independent block assembly keeps compression deterministic across worker counts and platforms. For streaming, parse a frame's directory once and decode any block from its own payload bytes on any thread, without per-block heap allocation. Ratios and throughput depend on the data and hardware.
 
 ---
 

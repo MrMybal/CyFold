@@ -9,7 +9,11 @@ enum class Profile : uint8_t {
     Fast = 0,
     Balanced = 1,
     Structured = 2,
-    Texture = 3
+    Texture = 3,
+    // Per-block automatic choice between StoredRaw / Fast / Balanced / Structured, weighing size
+    // against decode speed (see CompressOptions::autoSlowerModeMinGainPercent). Frames written with
+    // Auto mix block modes; the frame header records profile id 4.
+    Auto = 4
 };
 
 [[nodiscard]] constexpr std::string_view profileName(Profile profile) noexcept {
@@ -18,6 +22,7 @@ enum class Profile : uint8_t {
         case Profile::Balanced: return "Balanced";
         case Profile::Structured: return "Structured";
         case Profile::Texture: return "Texture";
+        case Profile::Auto: return "Auto";
     }
     return "Unknown";
 }
@@ -118,6 +123,15 @@ struct CompressOptions {
     // Texture profile options
     TextureFormat textureFormat = TextureFormat::BC7;
     float rdoLambda = 0.0f; // 0.0 = strictly lossless; > 0.0 = offline RDO pre-conditioning
+
+    // Store a block raw unless compression saves at least this percentage of its size (0 = any saving).
+    // Runtime asset packs typically use 3..10: a block that barely compresses costs far more to decode
+    // (~1 GB/s) than to copy (> 10 GB/s).
+    uint8_t minSavingsPercent = 0;
+
+    // Profile::Auto only: a slower-to-decode mode (Balanced, or Structured with a Balanced inner codec)
+    // is chosen over the best fast-to-decode candidate only if it is at least this much smaller.
+    uint8_t autoSlowerModeMinGainPercent = 3;
 
     // Optional parallelism (0 = single-threaded; >1 uses default pool if jobSystem == nullptr)
     uint32_t maxThreads = 1;

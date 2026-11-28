@@ -1,5 +1,7 @@
 #pragma once
 
+#include "cyfold/core/SimdConfig.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <span>

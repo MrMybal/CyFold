@@ -13,6 +13,9 @@ struct TextureQualityMetrics {
     double mse = 0.0;
     double rmse = 0.0;
     double psnrDb = 99.0; // 99.0 represents identical / lossless (MSE == 0)
+    // Blocks that differ but cannot be decoded exactly by the built-in decoders (BC7 modes other than 6,
+    // ASTC); excluded from mse / psnrDb. Always 0 for frames produced by CyFold's own RDO.
+    uint32_t unmeasuredBlocks = 0u;
 };
 
 // Lossless stream-split / reassemble for BC1, BC4, BC5, BC7, ASTC blocks.
@@ -28,6 +31,8 @@ void textureReassembleStreams(
 
 // Offline deterministic Rate-Distortion Optimization pre-conditioning (rdoLambda > 0.0f).
 // When rdoLambda <= 0.0f, copies input verbatim (strictly lossless).
+// Coverage: BC1 (RGBA-aware, incl. 3-colour/transparent mode), BC4, BC5, BC7 mode-6 blocks only.
+// BC7 blocks in other modes and ASTC textures are left untouched (no exact decoder to bound error).
 void preconditionTextureRdo(
     TextureFormat format,
     std::span<const uint8_t> input,

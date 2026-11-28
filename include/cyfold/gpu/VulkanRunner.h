@@ -15,12 +15,21 @@ struct VulkanRunnerConfig {
     std::string shaderSpvDir; // directory containing Decode*.cs.spv
     bool enableValidation = true;
     bool requireValidation = false;
+    // Defense in depth only: the shaders bound-check every access themselves.
+    bool enableRobustBufferAccess = true;
+    // Dispatch splitting caps (0 = device limit / built-in default). Both are clamped to the device
+    // limits (maxComputeWorkGroupCount[0], maxStorageBufferRange, maxMemoryAllocationSize).
+    uint32_t maxGroupsPerDispatch = 0u;
+    uint64_t maxScratchBytesPerDispatch = 0u; // default: 256 MiB
+    // Maximum time to wait for one frame's GPU work before reporting GpuError.
+    uint64_t fenceTimeoutNs = 30'000'000'000ULL;
 };
 
 struct GpuDecodeStats {
-    GpuDecodeShader shader = GpuDecodeShader::DecodeFast;
+    GpuDecodeShader shader = GpuDecodeShader::DecodeFast; // shader that decoded the most blocks
     uint32_t blockCount = 0u;
-    double gpuKernelMs = 0.0;      // Pure GPU compute kernel time via VK_QUERY_TYPE_TIMESTAMP
+    uint32_t dispatchCount = 0u;
+    double gpuKernelMs = 0.0;      // Pure GPU compute kernel time via VK_QUERY_TYPE_TIMESTAMP (all dispatches)
     double gpuThroughputGBps = 0.0;
 };
 
@@ -38,11 +47,15 @@ public:
 
     [[nodiscard]] bool isInitialized() const noexcept;
     [[nodiscard]] bool validationLayersActive() const noexcept;
+    [[nodiscard]] bool robustBufferAccessEnabled() const noexcept;
+    [[nodiscard]] bool deviceLost() const noexcept;
     [[nodiscard]] uint32_t validationErrorCount() const noexcept;
     [[nodiscard]] std::string deviceName() const;
     [[nodiscard]] std::vector<std::string> validationMessages() const;
 
     // Decompresses a .cyfold frame directly on GPU (VRAM) and reads back the exact output bytes.
+    // Honours DecodeLimits (including block / frame XXH64 verification, done on the host after
+    // readback). On failure outDecoded is left empty.
     [[nodiscard]] Status decompressFrame(
         std::span<const uint8_t> compressedFrame,
         std::vector<uint8_t>& outDecoded,

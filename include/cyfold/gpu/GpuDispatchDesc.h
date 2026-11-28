@@ -3,7 +3,9 @@
 #include <cstdint>
 #include <span>
 #include <string_view>
+#include <vector>
 
+#include "cyfold/codec/FrameCodec.h"
 #include "cyfold/core/Limits.h"
 #include "cyfold/core/Status.h"
 #include "cyfold/core/Types.h"
@@ -17,6 +19,8 @@ enum class GpuDecodeShader : uint8_t {
     DecodeStructured = 2,
     DecodeTexture = 3
 };
+
+inline constexpr uint32_t kGpuDecodeShaderCount = 4u;
 
 [[nodiscard]] constexpr std::string_view gpuDecodeShaderName(GpuDecodeShader shader) noexcept {
     switch (shader) {
@@ -48,24 +52,93 @@ enum class GpuDecodeShader : uint8_t {
     return "";
 }
 
+// ---------------------------------------------------------------------------------------------
+// GPU <-> host contract constants (mirrored in shaders/cyfold/CyFoldShared.slang).
+// ---------------------------------------------------------------------------------------------
+
+// Per-workgroup scratch: 5 slots of (kMaxBlockSize + 4096) bytes = 4 rANS symbol streams + 1 staging slot.
+inline constexpr uint32_t kGpuScratchSlotBytes = 69632u;
+inline constexpr uint32_t kGpuScratchBytesPerBlock = 5u * kGpuScratchSlotBytes; // 348160
+// gErrorFlags must be cleared to this value before the dispatches: a block that no dispatch decoded
+// keeps it and is reported as an error. Shaders write 0 on success and a non-zero code on failure.
+inline constexpr uint32_t kGpuErrorFlagNotDecoded = 0xFFFFFFFFu;
+// Vulkan 1.3 guaranteed minimums (maxComputeWorkGroupCount[0], maxStorageBufferRange).
+inline constexpr uint32_t kGpuDefaultMaxGroupsPerDispatch = 65535u;
+inline constexpr uint64_t kGpuDefaultMaxScratchBytesPerDispatch = 1ULL << 27u; // 128 MiB
+
+// Block-mode routing: every block is decoded by exactly one shader (mirrors cyfold::shaderOwnsMode).
+[[nodiscard]] constexpr GpuDecodeShader gpuDecodeShaderForBlockMode(uint32_t mode) noexcept {
+    switch (mode) {
+        case gpu::kBlockModeBalanced: return GpuDecodeShader::DecodeRans32;
+        case gpu::kBlockModeStructured: return GpuDecodeShader::DecodeStructured;
+        case gpu::kBlockModeTexture: return GpuDecodeShader::DecodeTexture;
+        default: return GpuDecodeShader::DecodeFast; // StoredRaw, Fast
+    }
+}
+
+[[nodiscard]] constexpr bool gpuDecodeShaderUsesScratch(GpuDecodeShader shader) noexcept {
+    return shader != GpuDecodeShader::DecodeFast;
+}
+
+// Device / budget limits used to split the work into several dispatches.
+struct GpuPlanOptions {
+    uint32_t maxGroupsPerDispatch = kGpuDefaultMaxGroupsPerDispatch;            // <= maxComputeWorkGroupCount[0]
+    uint64_t maxScratchBytesPerDispatch = kGpuDefaultMaxScratchBytesPerDispatch; // <= maxStorageBufferRange
+};
+
+// One vkCmdDispatch: workgroup g handles block (pushConstants.firstBlockIndex + g) if `shader` owns
+// that block's mode, otherwise it exits immediately without writing. All scratch-using dispatches
+// reuse the same scratch buffer, so a compute->compute memory barrier is required between them.
+struct GpuDispatch {
+    gpu::DispatchDesc pushConstants{};
+    uint32_t groupCountX = 0u;
+    uint32_t groupCountY = 1u;
+    uint32_t groupCountZ = 1u;
+    GpuDecodeShader shader = GpuDecodeShader::DecodeFast;
+    bool usesScratch = false;
+    uint8_t padding_[2]{};
+};
+
 // Backend-agnostic GPU decompression dispatch plan consumable directly by Cyveyl or any Vulkan 1.3 RHI.
+//
+// Consumers MUST clear gErrorFlags to `errorFlagClearValue`, execute every entry of `dispatches` in
+// order (with a compute->compute barrier between scratch-using dispatches), and treat any non-zero
+// error flag as a decode failure. Block / frame XXH64 checksums are NOT verified by the shaders: the
+// consumer must verify them on the decoded output (VulkanRunner does). The legacy single-dispatch
+// fields `shader`, `pushConstants` and `groupCount*` only describe `dispatches.front()` and are kept
+// for source compatibility; executing only them is not enough for mixed-mode or large frames.
 struct GpuDispatchPlan {
     gpu::DispatchDesc pushConstants{};
     uint64_t requiredInputBytes = 0ULL;     // aligned to 4B
     uint64_t requiredOutputBytes = 0ULL;    // aligned to 4B
-    uint64_t requiredScratchBytes = 0ULL;   // per-block scratch (256KB * blockCount when needed)
+    uint64_t requiredScratchBytes = 0ULL;   // largest scratch-using dispatch (groups * stride), >= 16
     uint64_t requiredErrorFlagBytes = 0ULL; // blockCount * sizeof(uint32_t)
     uint64_t exactUncompressedBytes = 0ULL;
     uint32_t groupCountX = 0u;
     uint32_t groupCountY = 1u;
     uint32_t groupCountZ = 1u;
-    GpuDecodeShader shader = GpuDecodeShader::DecodeFast;
-    uint8_t padding_[3]{};
+    GpuDecodeShader shader = GpuDecodeShader::DecodeFast; // == dispatches.front().shader
+    GpuDecodeShader primaryShader = GpuDecodeShader::DecodeFast; // shader decoding the most blocks
+    uint8_t padding_[2]{};
+
+    uint32_t errorFlagClearValue = kGpuErrorFlagNotDecoded;
+    uint32_t blockCount = 0u;
+    std::vector<GpuDispatch> dispatches;
 };
 
-// Inspects a .cyfold frame and builds the exact GPU compute dispatch descriptor for Cyveyl / VulkanRunner.
+// Inspects a .cyfold frame and builds the GPU compute dispatches for Cyveyl / VulkanRunner.
+// Additionally rejects frames the 32-bit GPU path cannot address: > 4 GiB input or output,
+// directory or block output offsets that are not 4-byte aligned, or a scratch budget smaller
+// than one workgroup's scratch.
 [[nodiscard]] Result<GpuDispatchPlan> buildGpuDispatchPlan(
     std::span<const uint8_t> compressedFrame,
-    const DecodeLimits& limits = {}) noexcept;
+    const DecodeLimits& limits = {},
+    const GpuPlanOptions& options = {}) noexcept;
+
+// Same, from an already inspected frame (`info` must come from inspectFrame(compressedFrame)).
+[[nodiscard]] Result<GpuDispatchPlan> buildGpuDispatchPlanFromInfo(
+    std::span<const uint8_t> compressedFrame,
+    const FrameInfo& info,
+    const GpuPlanOptions& options = {}) noexcept;
 
 } // namespace cyfold

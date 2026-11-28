@@ -5,7 +5,7 @@ description: Adapter le profil, les blocs et le parallélisme aux données.
 section: Guides
 parent: overview
 order: 20
-sourceRevision: 1
+sourceRevision: 2
 previous: quickstart
 next: cpp-api
 ---
@@ -18,8 +18,11 @@ next: cpp-api
 | `Balanced` | Ressources générales et métadonnées | LZ77 avec offsets répétés et rANS entrelacé sur 32 voies |
 | `Structured` | Tableaux numériques, attributs SoA, indices | Filtres réversibles suivis d’un codec interne |
 | `Texture` | Blocs BC1/BC4/BC5/BC7/ASTC existants | Séparation de flux suivie d’un codec interne |
+| `Auto` | Données mixtes ou inconnues | Choix par bloc entre brut, Fast, Balanced et Structured |
 
-Commencez par `Balanced` pour les données générales. Comparez vos charges réelles avant de choisir un profil ou un niveau. Les blocs incompressibles utilisent `StoredRaw` ; les en-têtes et le répertoire ajoutent toutefois un surcoût au fichier complet.
+Commencez par `Balanced` pour les données générales, ou par `Auto` lorsqu’un fichier mélange texte, tableaux numériques et données incompressibles. Auto conserve le candidat rapide à décompresser, sauf si un candidat fondé sur rANS est plus petit d’au moins `autoSlowerModeMinGainPercent` (3 par défaut). Comparez vos charges réelles avant de choisir un profil ou un niveau.
+
+Pour les paquets d’exécution, réglez `minSavingsPercent` (par exemple à 5) : un bloc qui gagne moins est stocké brut et copié à la vitesse de la mémoire au lieu d’être décompressé. Les blocs incompressibles utilisent `StoredRaw` ; les en-têtes et le répertoire ajoutent toutefois un surcoût au fichier complet.
 
 ## Niveaux et blocs {#levels}
 

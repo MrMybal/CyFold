@@ -1,5 +1,6 @@
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iomanip>
@@ -41,20 +42,87 @@ bool writeFileBytes(const std::string& path, std::span<const uint8_t> data) {
     if (!data.empty()) {
         ofs.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
     }
-    return ofs.good();
+    // close() flushes the buffered tail: a full disk is only reported here.
+    ofs.close();
+    return !ofs.fail();
 }
+
+// Strict unsigned integer parsing: the whole token must be digits and fit in [minV, maxV].
+bool parseUnsigned(std::string_view text, uint64_t minV, uint64_t maxV, uint64_t& out) {
+    if (text.empty() || text.size() > 20u) {
+        return false;
+    }
+    uint64_t v = 0u;
+    for (char c : text) {
+        if (c < '0' || c > '9') {
+            return false;
+        }
+        const uint64_t digit = static_cast<uint64_t>(c - '0');
+        if (v > (UINT64_MAX - digit) / 10u) {
+            return false;
+        }
+        v = v * 10u + digit;
+    }
+    if (v < minV || v > maxV) {
+        return false;
+    }
+    out = v;
+    return true;
+}
+
+bool parseFloat(std::string_view text, float minV, float maxV, float& out) {
+    if (text.empty()) {
+        return false;
+    }
+    const std::string tmp(text);
+    char* end = nullptr;
+    const float v = std::strtof(tmp.c_str(), &end);
+    if (end != tmp.c_str() + tmp.size() || !(v >= minV && v <= maxV)) {
+        return false;
+    }
+    out = v;
+    return true;
+}
+
+// Fetches the value following option `name`, or reports a missing / invalid value.
+struct ArgCursor {
+    int argc;
+    char** argv;
+    int i;
+
+    bool value(std::string_view name, std::string_view& out) {
+        if (i + 1 >= argc) {
+            std::cerr << "Missing value for " << name << "\n";
+            return false;
+        }
+        out = std::string_view(argv[++i]);
+        return true;
+    }
+
+    bool number(std::string_view name, uint64_t minV, uint64_t maxV, uint64_t& out) {
+        std::string_view v;
+        if (!value(name, v)) {
+            return false;
+        }
+        if (!parseUnsigned(v, minV, maxV, out)) {
+            std::cerr << "Invalid value for " << name << ": '" << v << "' (expected " << minV << ".." << maxV << ")\n";
+            return false;
+        }
+        return true;
+    }
+};
 
 void printUsage() {
     std::cout
         << "CyFold CLI v" << cyfold::versionString() << " (SIMD: "
         << cyfold::simdBackendName(cyfold::activeSimdBackend()) << ")\n"
         << "Usage:\n"
-        << "  cyfold_cli compress <in> <out> [--profile fast|balanced|structured|texture]\n"
+        << "  cyfold_cli compress <in> <out> [--profile fast|balanced|structured|texture|auto]\n"
         << "             [--level 1..9] [--block-size 16384|32768|65536]\n"
         << "             [--stride 2|4|8|16] [--format bc1|bc4|bc5|bc7|astc]\n"
-        << "             [--rdo <lambda>] [--threads N]\n"
-        << "  cyfold_cli decompress <in> <out>\n"
-        << "  cyfold_cli inspect <in>\n"
+        << "             [--rdo <lambda>] [--min-savings 0..99] [--threads N]\n"
+        << "  cyfold_cli decompress <in> <out> [--max-size-mb N] [--threads N]\n"
+        << "  cyfold_cli inspect <in> [--max-size-mb N]\n"
         << "  cyfold_cli bench [--size-mb N]\n"
         << "  cyfold_cli verify-gpu <in> [--shaders <spv_dir>]\n";
 }
@@ -68,26 +136,38 @@ int cmdCompress(int argc, char** argv) {
     const std::string outPath = argv[3];
 
     cyfold::CompressOptions opts{};
-    for (int i = 4; i < argc; ++i) {
-        const std::string_view arg(argv[i]);
-        auto nextVal = [&]() -> std::string_view {
-            return (i + 1 < argc) ? std::string_view(argv[++i]) : std::string_view{};
-        };
+    ArgCursor cur{argc, argv, 3};
+    for (cur.i = 4; cur.i < argc; ++cur.i) {
+        const std::string_view arg(argv[cur.i]);
+        uint64_t n = 0u;
+        std::string_view v;
         if (arg == "--profile") {
-            const auto v = nextVal();
+            if (!cur.value(arg, v)) return 1;
             if (v == "fast") opts.profile = cyfold::Profile::Fast;
             else if (v == "balanced") opts.profile = cyfold::Profile::Balanced;
             else if (v == "structured") opts.profile = cyfold::Profile::Structured;
             else if (v == "texture") opts.profile = cyfold::Profile::Texture;
+            else if (v == "auto") opts.profile = cyfold::Profile::Auto;
             else { std::cerr << "Unknown profile: " << v << "\n"; return 1; }
         } else if (arg == "--level") {
-            opts.level = static_cast<uint8_t>(std::stoi(std::string(nextVal())));
+            if (!cur.number(arg, 1u, 9u, n)) return 1;
+            opts.level = static_cast<uint8_t>(n);
         } else if (arg == "--block-size") {
-            opts.blockSize = static_cast<uint32_t>(std::stoul(std::string(nextVal())));
+            if (!cur.number(arg, 16384u, 65536u, n)) return 1;
+            if (!cyfold::isValidBlockSize(static_cast<uint32_t>(n))) {
+                std::cerr << "--block-size must be 16384, 32768 or 65536\n";
+                return 1;
+            }
+            opts.blockSize = static_cast<uint32_t>(n);
         } else if (arg == "--stride") {
-            opts.structuredStride = static_cast<uint8_t>(std::stoi(std::string(nextVal())));
+            if (!cur.number(arg, 2u, 16u, n)) return 1;
+            if (!cyfold::isValidStructuredStride(static_cast<uint32_t>(n))) {
+                std::cerr << "--stride must be 2, 4, 8 or 16\n";
+                return 1;
+            }
+            opts.structuredStride = static_cast<uint8_t>(n);
         } else if (arg == "--format") {
-            const auto v = nextVal();
+            if (!cur.value(arg, v)) return 1;
             if (v == "bc1") opts.textureFormat = cyfold::TextureFormat::BC1;
             else if (v == "bc4") opts.textureFormat = cyfold::TextureFormat::BC4;
             else if (v == "bc5") opts.textureFormat = cyfold::TextureFormat::BC5;
@@ -95,9 +175,20 @@ int cmdCompress(int argc, char** argv) {
             else if (v == "astc") opts.textureFormat = cyfold::TextureFormat::ASTC;
             else { std::cerr << "Unknown texture format: " << v << "\n"; return 1; }
         } else if (arg == "--rdo") {
-            opts.rdoLambda = std::stof(std::string(nextVal()));
+            if (!cur.value(arg, v)) return 1;
+            if (!parseFloat(v, 0.0f, 1000.0f, opts.rdoLambda)) {
+                std::cerr << "Invalid value for --rdo: '" << v << "' (expected 0..1000)\n";
+                return 1;
+            }
+        } else if (arg == "--min-savings") {
+            if (!cur.number(arg, 0u, 99u, n)) return 1;
+            opts.minSavingsPercent = static_cast<uint8_t>(n);
         } else if (arg == "--threads") {
-            opts.maxThreads = static_cast<uint32_t>(std::stoul(std::string(nextVal())));
+            if (!cur.number(arg, 0u, 1024u, n)) return 1;
+            opts.maxThreads = static_cast<uint32_t>(n);
+        } else {
+            std::cerr << "Unknown option: " << arg << "\n";
+            return 1;
         }
     }
 
@@ -128,9 +219,36 @@ int cmdCompress(int argc, char** argv) {
     return 0;
 }
 
+// Parses the decode-side options shared by decompress / inspect.
+bool parseDecodeOptions(int argc, char** argv, int first, cyfold::DecodeLimits& limits, uint32_t* threads) {
+    ArgCursor cur{argc, argv, first};
+    for (cur.i = first; cur.i < argc; ++cur.i) {
+        const std::string_view arg(argv[cur.i]);
+        uint64_t n = 0u;
+        if (arg == "--max-size-mb") {
+            if (!cur.number(arg, 1u, 1u << 30u, n)) return false;
+            limits.maxUncompressedBytes = n * 1024u * 1024u;
+            const uint64_t blocks = (limits.maxUncompressedBytes + cyfold::kMinBlockSize - 1u) / cyfold::kMinBlockSize;
+            limits.maxBlockCount = blocks > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(blocks);
+        } else if (arg == "--threads" && threads != nullptr) {
+            if (!cur.number(arg, 0u, 1024u, n)) return false;
+            *threads = static_cast<uint32_t>(n);
+        } else {
+            std::cerr << "Unknown option: " << arg << "\n";
+            return false;
+        }
+    }
+    return true;
+}
+
 int cmdDecompress(int argc, char** argv) {
     if (argc < 4) {
         printUsage();
+        return 1;
+    }
+    cyfold::DecodeLimits limits{};
+    uint32_t threads = 1u;
+    if (!parseDecodeOptions(argc, argv, 4, limits, &threads)) {
         return 1;
     }
     std::vector<uint8_t> input;
@@ -138,19 +256,27 @@ int cmdDecompress(int argc, char** argv) {
         std::cerr << "Failed to read input file: " << argv[2] << "\n";
         return 1;
     }
+    auto infoRes = cyfold::inspectFrame(input, limits);
+    if (!infoRes.isOk()) {
+        std::cerr << "Decompression failed: " << infoRes.status().toString() << "\n";
+        return 1;
+    }
+    std::vector<uint8_t> output(static_cast<size_t>(infoRes.value().uncompressedSize));
+    cyfold::DefaultJobSystem jobs(threads);
     const auto t0 = std::chrono::steady_clock::now();
-    auto res = cyfold::decompress(input);
+    auto res = threads == 1u ? cyfold::decompressToBuffer(input, output, limits)
+                             : cyfold::decompressToBuffer(input, output, limits, jobs);
     const auto t1 = std::chrono::steady_clock::now();
     if (!res.isOk()) {
         std::cerr << "Decompression failed: " << res.status().toString() << "\n";
         return 1;
     }
-    if (!writeFileBytes(argv[3], res.value())) {
+    if (!writeFileBytes(argv[3], output)) {
         std::cerr << "Failed to write output file: " << argv[3] << "\n";
         return 1;
     }
     const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-    std::cout << "Decompressed " << input.size() << " -> " << res.value().size()
+    std::cout << "Decompressed " << input.size() << " -> " << output.size()
               << " bytes in " << std::fixed << std::setprecision(2) << ms << " ms\n";
     return 0;
 }
@@ -160,12 +286,16 @@ int cmdInspect(int argc, char** argv) {
         printUsage();
         return 1;
     }
+    cyfold::DecodeLimits limits{};
+    if (!parseDecodeOptions(argc, argv, 3, limits, nullptr)) {
+        return 1;
+    }
     std::vector<uint8_t> input;
     if (!readFileBytes(argv[2], input)) {
         std::cerr << "Failed to read input file: " << argv[2] << "\n";
         return 1;
     }
-    auto res = cyfold::inspectFrame(input);
+    auto res = cyfold::inspectFrame(input, limits);
     if (!res.isOk()) {
         std::cerr << "Inspect failed: " << res.status().toString() << "\n";
         return 1;
@@ -190,15 +320,21 @@ int cmdInspect(int argc, char** argv) {
               << " Balanced=" << modeCounts[2]
               << " Structured=" << modeCounts[3]
               << " Texture=" << modeCounts[4] << "\n"
-              << "  FrameXXH64       : 0x" << std::hex << info.frameChecksumXxh64 << std::dec << "\n";
+              << "  FrameXXH64       : 0x" << std::hex << std::setw(16) << std::setfill('0')
+              << info.frameChecksumXxh64 << std::dec << std::setfill(' ') << "\n";
     return 0;
 }
 
 int cmdBench(int argc, char** argv) {
     size_t sizeMb = 4u;
     for (int i = 2; i < argc; ++i) {
-        if (std::string_view(argv[i]) == "--size-mb" && i + 1 < argc) {
-            sizeMb = static_cast<size_t>(std::stoul(argv[++i]));
+        uint64_t n = 0u;
+        if (std::string_view(argv[i]) == "--size-mb" && i + 1 < argc && parseUnsigned(argv[i + 1], 1u, 4096u, n)) {
+            sizeMb = static_cast<size_t>(n);
+            ++i;
+        } else {
+            std::cerr << "Usage: cyfold_cli bench [--size-mb 1..4096]\n";
+            return 1;
         }
     }
     const size_t totalBytes = sizeMb * 1024u * 1024u;
@@ -209,7 +345,7 @@ int cmdBench(int argc, char** argv) {
 
     std::cout << "CyFold Quick Bench (" << sizeMb << " MiB, SIMD="
               << cyfold::simdBackendName(cyfold::activeSimdBackend()) << ")\n";
-    for (auto profile : {cyfold::Profile::Fast, cyfold::Profile::Balanced, cyfold::Profile::Structured}) {
+    for (auto profile : {cyfold::Profile::Fast, cyfold::Profile::Balanced, cyfold::Profile::Structured, cyfold::Profile::Auto}) {
         cyfold::CompressOptions opts{};
         opts.profile = profile;
         opts.level = 5u;
@@ -218,6 +354,10 @@ int cmdBench(int argc, char** argv) {
         const auto t0 = std::chrono::steady_clock::now();
         auto c = cyfold::compress(data, opts);
         const auto t1 = std::chrono::steady_clock::now();
+        if (!c.isOk()) {
+            std::cerr << "  " << cyfold::profileName(profile) << ": compression failed: " << c.status().toString() << "\n";
+            return 1;
+        }
         auto d = cyfold::decompress(c.value());
         const auto t2 = std::chrono::steady_clock::now();
 

@@ -5,7 +5,7 @@ description: Compresser des vues d’octets, inspecter les trames et limiter le 
 section: Référence
 parent: overview
 order: 30
-sourceRevision: 1
+sourceRevision: 2
 previous: profiles
 next: gpu
 kind: api
@@ -54,7 +54,9 @@ Les déclarations sont dans `cyfold/codec/FrameCodec.h`. Les entrées utilisent 
 | `inspectFrame(compressed, limits)` | `Result<FrameInfo>` ; valide l’en-tête et le répertoire sans décompresser les charges |
 | `decompress(compressed, limits)` | `Result<std::vector<uint8_t>>` contenant les octets restaurés |
 | `decompressToBuffer(compressed, output, limits)` | `Result<size_t>` indiquant les octets écrits |
-| `decompressBlock(compressed, blockIndex, output, limits)` | `Result<size_t>` pour un bloc ; l’indice commence à zéro |
+| `decompressToBuffer(compressed, output, limits, jobs)` | Même sortie, blocs décompressés en parallèle par un `IJobSystem` |
+| `decompressBlock(compressed, blockIndex, output, limits)` | `Result<size_t>` pour un bloc ; l’indice commence à zéro ; analyse le répertoire à chaque appel |
+| `decompressBlock(info, compressed, blockIndex, output, limits)` | Identique, avec un `FrameInfo` analysé une seule fois |
 
 `FrameInfo` fournit `uncompressedSize`, `blockSize`, `blockCount`, `profile`, les indicateurs, la somme de contrôle et le répertoire `blocks`. Un tampon trop petit produit `OutputBufferTooSmall` ; ne lisez pas `.value()` après un échec. Maintenez les vues d’entrée valides pendant chaque appel et utilisez des zones distinctes pour l’entrée et la sortie.
 
@@ -66,4 +68,24 @@ Réglez les limites selon les tailles attendues avant de traiter des trames exte
 
 `Result<T>` expose `isOk()`, une conversion booléenne, `status()` et `value()`. `Status::code` identifie notamment `TruncatedInput`, `ChecksumMismatch`, `LimitExceeded`, `InvalidBlockIndex` et `InvalidLzOffset`. `Status::toString()` fournit un message lisible. Une entrée invalide produit un résultat d’échec ; les opérations avec allocation nécessitent toujours votre politique C++ habituelle pour les échecs d’allocation.
 
-Pour un accès partiel, inspectez la trame, allouez la taille décompressée du bloc sélectionné, puis appelez `decompressBlock`. Les autres charges ne sont pas décompressées, mais chaque appel inspecte encore le répertoire.
+Pour un accès partiel, inspectez la trame une seule fois, allouez la taille décompressée du bloc sélectionné, puis appelez la surcharge de `decompressBlock` qui reçoit `FrameInfo`. La surcharge sans `FrameInfo` analyse tout le répertoire à chaque appel, ce qui devient coûteux pour les trames de plusieurs milliers de blocs.
+
+## Lire des blocs depuis le stockage {#streaming}
+
+Un jeu ou un chargeur de ressources ne lit en général que les octets nécessaires. Analysez l’en-tête et le répertoire une seule fois, puis décompressez n’importe quel bloc à partir de ses seuls octets de charge, sur n’importe quel fil :
+
+```cpp
+// 1. Lire les 48 premiers octets, puis l’en-tête et le répertoire.
+auto dirBytes = cyfold::frameDirectoryBytes(header48);
+auto info = cyfold::inspectFrameDirectory(headerAndDirectory, fileSize);
+// 2. Pour le bloc i, lire blocks[i].compressedSize octets à blockCompressedOffset(blocks[i]).
+auto written = cyfold::decodeBlock(info.value(), i, payload, destination);
+```
+
+`inspectFrameDirectory` valide les offsets des charges par rapport à `fileSize` sans disposer des charges. `decodeBlock` exige exactement `compressedSize` octets de charge et vérifie la somme de contrôle du bloc lorsque la trame en contient une. Les décodeurs réutilisent des tampons temporaires propres à chaque fil : en régime établi, la décompression n’effectue aucune allocation sur le tas. Appelez `releaseThreadDecodeScratch()` sur un fil de travail durable pour rendre cette mémoire après une phase de chargement.
+
+## Décompression parallèle {#parallel}
+
+Transmettez un `IJobSystem` à `decompressToBuffer` pour décompresser les blocs indépendants en parallèle. La sortie est identique à celle de l’appel séquentiel. `DefaultJobSystem` est un groupe de fils persistant : créez-le une fois et réutilisez-le, ses fils démarrent au premier usage. Une exception levée par une tâche est relancée par `parallelFor` dans le fil appelant.
+
+Le XXH64 de trame est une passe séquentielle sur toute la sortie. Pour des paquets fiables déjà vérifiés à l’installation, `DecodeLimits::streaming()` conserve les sommes de contrôle par bloc et omet cette passe.

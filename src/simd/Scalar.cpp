@@ -3,6 +3,7 @@
 #include "cyfold/codec/Rans32.h"
 #include "cyfold/codec/StructuredCodec.h"
 #include "cyfold/shared/GpuFrameDesc.h"
+#include "../codec/LzCopy.h"
 
 #include <cstring>
 
@@ -19,10 +20,6 @@ inline uint32_t readLe32Scalar(const uint8_t* p) noexcept {
            (static_cast<uint32_t>(p[1]) << 8u) |
            (static_cast<uint32_t>(p[2]) << 16u) |
            (static_cast<uint32_t>(p[3]) << 24u);
-}
-
-inline size_t alignUp4Scalar(size_t n) noexcept {
-    return (n + 3u) & ~size_t{3u};
 }
 
 } // namespace
@@ -52,6 +49,9 @@ void matchCopyBytesScalar(uint8_t* dst, size_t offset, size_t length) noexcept {
     }
 }
 
+// Canonical Fast-profile decoder. LZ reconstruction is not ISA-specific, so every backend entry point
+// (decodeFastBlockAvx2/Avx512/Neon) forwards here; speed comes from the wild-copy primitives in
+// LzCopy.h (16-byte chunk copies with in-bounds overrun, pattern expansion for short offsets).
 Status decodeFastBlockScalar(
     std::span<const uint8_t> payload,
     std::span<uint8_t> output) {
@@ -65,7 +65,8 @@ Status decodeFastBlockScalar(
     const uint32_t matchCount = readLe32Scalar(base + 8u);
     const uint32_t extraLenBytes = readLe32Scalar(base + 12u);
 
-    const uint64_t offsetBytes = alignUp4Scalar(static_cast<uint64_t>(matchCount) * 2ULL);
+    // 64-bit arithmetic throughout: no truncation on 32-bit targets.
+    const uint64_t offsetBytes = (static_cast<uint64_t>(matchCount) * 2ULL + 3ULL) & ~uint64_t{3u};
     const uint64_t totalNeeded = static_cast<uint64_t>(sizeof(gpu::FastBlockHeader)) +
                                  offsetBytes +
                                  static_cast<uint64_t>(tokenCount) +
@@ -74,11 +75,15 @@ Status decodeFastBlockScalar(
     if (totalNeeded > payload.size()) {
         return Status::error(ErrorCode::TruncatedInput, "Fast block sub-streams exceed payload size");
     }
+    if (matchCount > tokenCount) {
+        return Status::error(ErrorCode::CorruptedStream, "Fast block matchCount exceeds tokenCount");
+    }
 
     const uint8_t* const offsetsPtr = base + sizeof(gpu::FastBlockHeader);
     const uint8_t* const tokensPtr = offsetsPtr + offsetBytes;
     const uint8_t* const extraPtr = tokensPtr + tokenCount;
     const uint8_t* const litPtr = extraPtr + extraLenBytes;
+    const uint8_t* const payloadEnd = base + payload.size();
 
     uint8_t* const out = output.data();
     const size_t outCap = output.size();
@@ -118,7 +123,9 @@ Status decodeFastBlockScalar(
             return Status::error(ErrorCode::CorruptedStream, "Fast block literal run out of bounds");
         }
         if (litLen > 0u) {
-            std::memcpy(out + outPos, litPtr + litCursor, litLen);
+            const uint8_t* const litSrc = litPtr + litCursor;
+            detail::lz::copyLiterals(out + outPos, litSrc, litLen, outCap - outPos,
+                                     static_cast<size_t>(payloadEnd - litSrc));
             litCursor += litLen;
             outPos += litLen;
         }
@@ -145,7 +152,7 @@ Status decodeFastBlockScalar(
         if (matchLen > outCap - outPos) {
             return Status::error(ErrorCode::CorruptedStream, "Fast block match exceeds output bounds");
         }
-        matchCopyBytesScalar(out + outPos, offset, matchLen);
+        detail::lz::copyMatch(out + outPos, offset, matchLen, outCap - outPos);
         outPos += matchLen;
     }
 
@@ -160,7 +167,7 @@ Status decodeFastBlockScalar(
 Status decodeRans32Scalar(
     std::span<const uint8_t> encoded,
     std::span<uint8_t> output) {
-    Rans32ParsedHeader parsed{};
+    Rans32ParsedHeader parsed;
     Status st = parseRans32HeaderAndTable(encoded, output.size(), parsed);
     if (!st.isOk()) {
         return st;

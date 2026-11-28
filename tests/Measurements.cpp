@@ -150,21 +150,21 @@ int main() {
         }
         const double dec1GBps = static_cast<double>(src.size()) / (bestDec1Sec * 1e9);
 
-        // Decode NT (parallel block decode across hwThreads)
-        auto info = cyfold::inspectFrame(frame).value();
+        // Decode NT (parallel block decode across hwThreads, per-block checksums kept).
+        // The pool is created once and reused: thread start-up is not part of the measurement.
         cyfold::DefaultJobSystem pool(hwThreads);
-        cyfold::DecodeLimits noFrameHash{};
-        noFrameHash.verifyFrameChecksum = false;
+        const cyfold::DecodeLimits streamingLimits = cyfold::DecodeLimits::streaming();
+        (void)cyfold::decompressToBuffer(frame, decBuf, streamingLimits, pool); // warm-up
 
         double bestDecNSec = 1e9;
         for (int r = 0; r < 3; ++r) {
             const auto d0 = std::chrono::steady_clock::now();
-            pool.parallelFor(info.blockCount, [&](uint32_t bi) {
-                const auto& blk = info.blocks[bi];
-                std::span<uint8_t> slice(decBuf.data() + blk.uncompressedOffsetLo, blk.uncompressedSize);
-                (void)cyfold::decompressBlock(frame, bi, slice, noFrameHash);
-            });
+            auto res = cyfold::decompressToBuffer(frame, decBuf, streamingLimits, pool);
             const auto d1 = std::chrono::steady_clock::now();
+            if (!res.isOk() || decBuf != src) {
+                std::cerr << "[FAIL] parallel decode failed for " << bc.name << "\n";
+                return 1;
+            }
             bestDecNSec = std::min(bestDecNSec, std::chrono::duration<double>(d1 - d0).count());
         }
         const double decNGBps = static_cast<double>(src.size()) / (bestDecNSec * 1e9);

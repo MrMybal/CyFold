@@ -1,5 +1,7 @@
 #pragma once
 
+#include "cyfold/core/SimdConfig.h"
+
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -54,7 +56,9 @@ struct Rans32ParsedHeader {
     uint32_t laneWordOffsets[32]{};
     uint32_t laneWordCounts[32]{};
     const uint8_t* wordsBase = nullptr;
-    uint32_t slotInfo[4096]{}; // packed: sym[0..7] | freq[8..19] | cdf[20..31]
+    // packed: sym[0..7] | freq[8..19] | cdf[20..31]. Intentionally not value-initialised (16 KiB):
+    // parseRans32HeaderAndTable writes all 4096 slots of every valid table.
+    uint32_t slotInfo[4096];
 };
 
 [[nodiscard]] Status parseRans32HeaderAndTable(

@@ -10,8 +10,14 @@ CyFold decodes `.cyfold` frames directly in VRAM using 4 Slang compute shaders (
 All 4 shaders share the exact same pipeline layout:
 - **Binding 0** (`STORAGE_BUFFER`, read-only): `ByteAddressBuffer gCompressed` — raw `.cyfold` frame bytes.
 - **Binding 1** (`STORAGE_BUFFER`, read/write): `RWByteAddressBuffer gOutput` — destination decompressed buffer (`alignUp4(uncompressedSize)` bytes).
-- **Binding 2** (`STORAGE_BUFFER`, read/write): `RWByteAddressBuffer gScratch` — per-block scratch (`256 KB * blockCount` when decoding Balanced/Structured/Texture; 16B dummy buffer for Fast-only).
-- **Binding 3** (`STORAGE_BUFFER`, read/write): `RWStructuredBuffer<uint> gErrorFlags` — `blockCount * 4` bytes, zero-initialized; non-zero indicates malformed/corrupted block.
+- **Binding 2** (`STORAGE_BUFFER`, read/write): `RWByteAddressBuffer gScratch` — per-workgroup scratch, `kGpuScratchBytesPerBlock` (348,160 B = 5 slots of 69,632 B) per group of the largest scratch-using dispatch (`plan.requiredScratchBytes`); 16B dummy buffer for Fast/StoredRaw-only frames.
+- **Binding 3** (`STORAGE_BUFFER`, read/write): `RWStructuredBuffer<uint> gErrorFlags` — `blockCount * 4` bytes, filled with `0xFFFFFFFF` (`plan.errorFlagClearValue`) before the dispatches; each block is set to 0 on success or to a non-zero error code.
+
+## Dispatch plan
+`buildGpuDispatchPlan()` returns `plan.dispatches`: blocks are routed by storage mode (`StoredRaw`/`Fast` → `DecodeFast`, `Balanced` → `DecodeRans32`, `Structured` → `DecodeStructured`, `Texture` → `DecodeTexture`) and split so that no dispatch exceeds `GpuPlanOptions::maxGroupsPerDispatch` (default 65,535) or `maxScratchBytesPerDispatch` (default 128 MiB). Execute all of them; insert a compute→compute barrier between scratch-using dispatches (they share `gScratch`). Frames above 4 GiB and unaligned directories/outputs are rejected by the plan.
+
+## Robustness contract
+Shaders re-validate every field they use (overflow-safe 32-bit bounds, Structured/Texture headers, StoredRaw sizes, scratch slot bounds) and reject exactly what the CPU decoder rejects, without out-of-bounds access. They do not compute XXH64: `VulkanRunner` verifies block/frame checksums on the host after readback according to `DecodeLimits`; other integrations must do the same for untrusted input.
 - **Push Constants** (`COMPUTE_BIT`, 32 bytes): `cyfold::gpu::DispatchDesc`.
 
 ## Hardware Portability Guarantees

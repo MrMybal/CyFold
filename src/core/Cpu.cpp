@@ -9,6 +9,11 @@
     #include <immintrin.h>
 #endif
 
+#if defined(__APPLE__) && (defined(__x86_64__) || defined(__i386__))
+    #include <sys/sysctl.h>
+    #include <sys/types.h>
+#endif
+
 #if defined(__linux__) && defined(__aarch64__)
     #include <sys/auxv.h>
     #ifndef HWCAP_SVE
@@ -56,6 +61,8 @@ CpuFeatures detectCpuFeaturesUncached() noexcept {
     uint32_t regs[4] = {0, 0, 0, 0};
     queryCpuid(0, 0, regs);
     const uint32_t maxLeaf = regs[0];
+    // Vendor string "AuthenticAMD" = EBX "Auth", EDX "enti", ECX "cAMD".
+    const bool isAmd = regs[1] == 0x68747541u && regs[3] == 0x69746E65u && regs[2] == 0x444D4163u;
 
     if (maxLeaf >= 1u) {
         queryCpuid(1, 0, regs);
@@ -72,12 +79,25 @@ CpuFeatures detectCpuFeaturesUncached() noexcept {
             if (ymmEnabled) {
                 f.avx2 = (regs[1] & (1u << 5u)) != 0u;
             }
-            if (zmmEnabled) {
+            bool zmmUsable = zmmEnabled;
+#if defined(__APPLE__)
+            // macOS enables the AVX-512 register state lazily (on first use), so XCR0 does not
+            // advertise ZMM state up front; the kernel reports support through sysctl instead.
+            if (!zmmUsable && ymmEnabled) {
+                int value = 0;
+                size_t size = sizeof(value);
+                zmmUsable = sysctlbyname("hw.optional.avx512f", &value, &size, nullptr, 0) == 0 && value != 0;
+            }
+#endif
+            if (zmmUsable && ymmEnabled) {
                 const bool avx512f = (regs[1] & (1u << 16u)) != 0u;
                 const bool avx512dq = (regs[1] & (1u << 17u)) != 0u;
                 const bool avx512bw = (regs[1] & (1u << 30u)) != 0u;
                 const bool avx512vl = (regs[1] & (1u << 31u)) != 0u;
-                f.avx512 = avx512f && avx512dq && avx512bw && avx512vl;
+                // The AVX-512 backend also calls AVX2 kernels: require AVX2 explicitly (a hypervisor
+                // may mask the AVX2 CPUID bit while still exposing AVX-512F).
+                f.avx512 = f.avx2 && avx512f && avx512dq && avx512bw && avx512vl;
+                f.slowGather512 = f.avx512 && isAmd;
             }
         }
     }
@@ -142,12 +162,9 @@ SimdBackend simdBackendOverride() noexcept {
     return static_cast<SimdBackend>(gSimdOverride.load(std::memory_order_relaxed));
 }
 
-SimdBackend activeSimdBackend() noexcept {
-    const SimdBackend forced = simdBackendOverride();
-    if (forced != SimdBackend::Automatic && isSimdBackendSupported(forced)) {
-        return forced;
-    }
+namespace {
 
+SimdBackend resolveAutomaticBackend() noexcept {
     if (isSimdBackendSupported(SimdBackend::Avx512)) {
         return SimdBackend::Avx512;
     }
@@ -161,6 +178,17 @@ SimdBackend activeSimdBackend() noexcept {
         return SimdBackend::Sse2;
     }
     return SimdBackend::Scalar;
+}
+
+} // namespace
+
+SimdBackend activeSimdBackend() noexcept {
+    const SimdBackend forced = simdBackendOverride();
+    if (forced != SimdBackend::Automatic && isSimdBackendSupported(forced)) {
+        return forced;
+    }
+    static const SimdBackend kAutomatic = resolveAutomaticBackend();
+    return kAutomatic;
 }
 
 void bulkCopyBytes(void* dst, const void* src, size_t bytes) noexcept {

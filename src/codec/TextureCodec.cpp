@@ -1,5 +1,8 @@
 #include "cyfold/codec/TextureCodec.h"
 
+#include "../core/Scratch.h"
+#include "LzCopy.h"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -38,10 +41,13 @@ inline void writeLe32(uint8_t* p, uint32_t v) noexcept {
     p[3] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
 }
 
+// Decoded texel. Alpha matters for the RDO metric: BC1 3-colour mode has a transparent index and
+// BC7 mode 6 carries RGBA endpoints, so ignoring alpha could silently make texels (in)visible.
 struct Rgb8 {
     uint8_t r = 0u;
     uint8_t g = 0u;
     uint8_t b = 0u;
+    uint8_t a = 255u;
 };
 
 Rgb8 unpackRgb565(uint16_t c) noexcept {
@@ -52,6 +58,7 @@ Rgb8 unpackRgb565(uint16_t c) noexcept {
         static_cast<uint8_t>((r5 << 3u) | (r5 >> 2u)),
         static_cast<uint8_t>((g6 << 2u) | (g6 >> 4u)),
         static_cast<uint8_t>((b5 << 3u) | (b5 >> 2u)),
+        255u,
     };
 }
 
@@ -63,19 +70,22 @@ void buildBc1Palette(uint16_t c0Raw, uint16_t c1Raw, std::array<Rgb8, 4>& pal) n
             static_cast<uint8_t>((2u * pal[0].r + pal[1].r + 1u) / 3u),
             static_cast<uint8_t>((2u * pal[0].g + pal[1].g + 1u) / 3u),
             static_cast<uint8_t>((2u * pal[0].b + pal[1].b + 1u) / 3u),
+            255u,
         };
         pal[3] = Rgb8{
             static_cast<uint8_t>((pal[0].r + 2u * pal[1].r + 1u) / 3u),
             static_cast<uint8_t>((pal[0].g + 2u * pal[1].g + 1u) / 3u),
             static_cast<uint8_t>((pal[0].b + 2u * pal[1].b + 1u) / 3u),
+            255u,
         };
     } else {
         pal[2] = Rgb8{
             static_cast<uint8_t>((pal[0].r + pal[1].r) / 2u),
             static_cast<uint8_t>((pal[0].g + pal[1].g) / 2u),
             static_cast<uint8_t>((pal[0].b + pal[1].b) / 2u),
+            255u,
         };
-        pal[3] = Rgb8{0u, 0u, 0u};
+        pal[3] = Rgb8{0u, 0u, 0u, 0u}; // 3-colour mode: index 3 is transparent black (BC1 / DXT1a)
     }
 }
 
@@ -124,7 +134,8 @@ double rgbPerceptualMse(const std::array<Rgb8, 16>& a, const std::array<Rgb8, 16
         const double dr = static_cast<double>(a[i].r) - static_cast<double>(b[i].r);
         const double dg = static_cast<double>(a[i].g) - static_cast<double>(b[i].g);
         const double db = static_cast<double>(a[i].b) - static_cast<double>(b[i].b);
-        sum += 0.299 * dr * dr + 0.587 * dg * dg + 0.114 * db * db;
+        const double da = static_cast<double>(a[i].a) - static_cast<double>(b[i].a);
+        sum += 0.299 * dr * dr + 0.587 * dg * dg + 0.114 * db * db + da * da;
     }
     return sum / 16.0;
 }
@@ -138,64 +149,56 @@ double scalarChannelMse(const std::array<uint8_t, 16>& a, const std::array<uint8
     return sum / 16.0;
 }
 
-// BC7 mode 6 (single subset, 7-bit RGBA endpoints + p-bits + 4-bit indices) exact decoder + general byte fallback.
-void decodeBc7ApproxTexels(const uint8_t* block, std::array<Rgb8, 16>& outTexels) noexcept {
-    const uint8_t b0 = block[0];
-    // Mode 6 has bit 6 set and bits 0..5 zero (0b01000000 = 0x40)
-    if ((b0 & 0x7Fu) == 0x40u) {
-        const uint64_t lo = readLe64(block + 0u);
-        const uint64_t hi = readLe64(block + 8u);
-        auto getBits = [&](uint32_t bitPos, uint32_t count) -> uint32_t {
-            if (bitPos + count <= 64u) {
-                return static_cast<uint32_t>((lo >> bitPos) & ((1ULL << count) - 1ULL));
-            }
-            if (bitPos >= 64u) {
-                return static_cast<uint32_t>((hi >> (bitPos - 64u)) & ((1ULL << count) - 1ULL));
-            }
-            const uint32_t loBits = 64u - bitPos;
-            const uint64_t partLo = lo >> bitPos;
-            const uint64_t partHi = hi & ((1ULL << (count - loBits)) - 1ULL);
-            return static_cast<uint32_t>(partLo | (partHi << loBits));
-        };
-
-        const uint32_t r0 = getBits(7u, 7u);
-        const uint32_t r1 = getBits(14u, 7u);
-        const uint32_t g0 = getBits(21u, 7u);
-        const uint32_t g1 = getBits(28u, 7u);
-        const uint32_t b0c = getBits(35u, 7u);
-        const uint32_t b1c = getBits(42u, 7u);
-        const uint32_t p0 = getBits(63u, 1u);
-        const uint32_t p1 = getBits(64u, 1u);
-
-        const uint32_t R0 = (r0 << 1u) | p0;
-        const uint32_t R1 = (r1 << 1u) | p1;
-        const uint32_t G0 = (g0 << 1u) | p0;
-        const uint32_t G1 = (g1 << 1u) | p1;
-        const uint32_t B0 = (b0c << 1u) | p0;
-        const uint32_t B1 = (b1c << 1u) | p1;
-
-        static constexpr uint32_t kWeights4[16] = {
-            0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64};
-
-        uint32_t bitCursor = 65u;
-        for (uint32_t i = 0u; i < 16u; ++i) {
-            const uint32_t idxBits = (i == 0u) ? 3u : 4u;
-            const uint32_t wIdx = getBits(bitCursor, idxBits);
-            bitCursor += idxBits;
-            const uint32_t w = kWeights4[wIdx & 15u];
-            outTexels[i] = Rgb8{
-                static_cast<uint8_t>(((64u - w) * R0 + w * R1 + 32u) >> 6u),
-                static_cast<uint8_t>(((64u - w) * G0 + w * G1 + 32u) >> 6u),
-                static_cast<uint8_t>(((64u - w) * B0 + w * B1 + 32u) >> 6u),
-            };
+// Exact BC7 mode 6 decoder (single subset, 7-bit RGBA endpoints + p-bits + 4-bit indices).
+// Returns false for every other BC7 mode: RDO and quality metrics only touch blocks they can decode
+// exactly (comparing raw bitstream bytes is not a distortion measure).
+bool decodeBc7Mode6(const uint8_t* block, std::array<Rgb8, 16>& outTexels) noexcept {
+    if ((block[0] & 0x7Fu) != 0x40u) {
+        return false;
+    }
+    const uint64_t lo = readLe64(block + 0u);
+    const uint64_t hi = readLe64(block + 8u);
+    auto getBits = [&](uint32_t bitPos, uint32_t count) -> uint32_t {
+        if (bitPos + count <= 64u) {
+            return static_cast<uint32_t>((lo >> bitPos) & ((1ULL << count) - 1ULL));
         }
-        return;
-    }
+        if (bitPos >= 64u) {
+            return static_cast<uint32_t>((hi >> (bitPos - 64u)) & ((1ULL << count) - 1ULL));
+        }
+        const uint32_t loBits = 64u - bitPos;
+        const uint64_t partLo = lo >> bitPos;
+        const uint64_t partHi = hi & ((1ULL << (count - loBits)) - 1ULL);
+        return static_cast<uint32_t>(partLo | (partHi << loBits));
+    };
 
-    // General BC7/ASTC fallback metric proxy when non-mode-6 blocks are encountered.
+    const uint32_t p0 = getBits(63u, 1u);
+    const uint32_t p1 = getBits(64u, 1u);
+    const uint32_t R0 = (getBits(7u, 7u) << 1u) | p0;
+    const uint32_t R1 = (getBits(14u, 7u) << 1u) | p1;
+    const uint32_t G0 = (getBits(21u, 7u) << 1u) | p0;
+    const uint32_t G1 = (getBits(28u, 7u) << 1u) | p1;
+    const uint32_t B0 = (getBits(35u, 7u) << 1u) | p0;
+    const uint32_t B1 = (getBits(42u, 7u) << 1u) | p1;
+    const uint32_t A0 = (getBits(49u, 7u) << 1u) | p0;
+    const uint32_t A1 = (getBits(56u, 7u) << 1u) | p1;
+
+    static constexpr uint32_t kWeights4[16] = {
+        0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64};
+
+    uint32_t bitCursor = 65u;
     for (uint32_t i = 0u; i < 16u; ++i) {
-        outTexels[i] = Rgb8{block[i], block[i], block[i]};
+        const uint32_t idxBits = (i == 0u) ? 3u : 4u; // anchor index drops its MSB
+        const uint32_t wIdx = getBits(bitCursor, idxBits);
+        bitCursor += idxBits;
+        const uint32_t w = kWeights4[wIdx & 15u];
+        outTexels[i] = Rgb8{
+            static_cast<uint8_t>(((64u - w) * R0 + w * R1 + 32u) >> 6u),
+            static_cast<uint8_t>(((64u - w) * G0 + w * G1 + 32u) >> 6u),
+            static_cast<uint8_t>(((64u - w) * B0 + w * B1 + 32u) >> 6u),
+            static_cast<uint8_t>(((64u - w) * A0 + w * A1 + 32u) >> 6u),
+        };
     }
+    return true;
 }
 
 uint32_t quantizeBc1Indices(
@@ -214,7 +217,8 @@ uint32_t quantizeBc1Indices(
             const double dr = static_cast<double>(target[i].r) - static_cast<double>(pal[p].r);
             const double dg = static_cast<double>(target[i].g) - static_cast<double>(pal[p].g);
             const double db = static_cast<double>(target[i].b) - static_cast<double>(pal[p].b);
-            const double err = 0.299 * dr * dr + 0.587 * dg * dg + 0.114 * db * db;
+            const double da = static_cast<double>(target[i].a) - static_cast<double>(pal[p].a);
+            const double err = 0.299 * dr * dr + 0.587 * dg * dg + 0.114 * db * db + da * da;
             if (err < bestErr) {
                 bestErr = err;
                 bestIdx = p;
@@ -588,13 +592,18 @@ void preconditionTextureRdo(
                 std::memcpy(output.data() + i * 16u + chOff, bestSub, 8u);
             }
         }
-    } else {
-        // BC7 / ASTC: local-window perceptual block reuse (full block & endpoint/mode reuse)
+    } else if (format == TextureFormat::BC7) {
+        // BC7: full-block reuse restricted to mode-6 blocks (exactly decodable). Blocks in other modes
+        // are never modified and never used as candidates. ASTC has no exact decoder here: no RDO.
         std::vector<std::array<Rgb8, 16>> decodedCache(k);
+        std::vector<uint8_t> decodable(k, 0u);
         for (size_t i = 0u; i < k; ++i) {
-            decodeBc7ApproxTexels(input.data() + i * 16u, decodedCache[i]);
+            decodable[i] = decodeBc7Mode6(input.data() + i * 16u, decodedCache[i]) ? 1u : 0u;
         }
         for (size_t i = 1u; i < k; ++i) {
+            if (decodable[i] == 0u) {
+                continue;
+            }
             const auto& origTex = decodedCache[i];
             const size_t winStart = (i > kWindow) ? (i - kWindow) : 0u;
             uint8_t bestBlock[16];
@@ -604,7 +613,9 @@ void preconditionTextureRdo(
             for (size_t j = winStart; j < i; ++j) {
                 const uint8_t* candBlk = output.data() + j * 16u;
                 std::array<Rgb8, 16> candTex{};
-                decodeBc7ApproxTexels(candBlk, candTex);
+                if (!decodeBc7Mode6(candBlk, candTex)) {
+                    continue;
+                }
                 const double fullMse = rgbPerceptualMse(origTex, candTex);
                 if (fullMse <= maxMse && fullMse < bestCost) {
                     bestCost = fullMse;
@@ -614,6 +625,7 @@ void preconditionTextureRdo(
             std::memcpy(output.data() + i * 16u, bestBlock, 16u);
         }
     }
+    // ASTC: lossless passthrough (output already holds the input).
 }
 
 TextureQualityMetrics evaluateTextureQuality(
@@ -656,13 +668,22 @@ TextureQualityMetrics evaluateTextureQuality(
             totalMse += 0.5 * (scalarChannelMse(ra, rb) + scalarChannelMse(ga, gb));
         } else {
             std::array<Rgb8, 16> ta{}, tb{};
-            decodeBc7ApproxTexels(a, ta);
-            decodeBc7ApproxTexels(b, tb);
-            totalMse += rgbPerceptualMse(ta, tb);
+            if (format == TextureFormat::BC7 && decodeBc7Mode6(a, ta) && decodeBc7Mode6(b, tb)) {
+                totalMse += rgbPerceptualMse(ta, tb);
+            } else {
+                // Differing blocks this decoder cannot reconstruct exactly (non-mode-6 BC7, ASTC):
+                // reported instead of being scored with a meaningless byte-level proxy.
+                ++m.unmeasuredBlocks;
+                continue;
+            }
         }
     }
 
-    m.mse = totalMse / static_cast<double>(k);
+    const size_t measured = k - m.unmeasuredBlocks;
+    if (measured == 0u) {
+        return m;
+    }
+    m.mse = totalMse / static_cast<double>(measured);
     m.rmse = std::sqrt(m.mse);
     if (m.mse <= 1e-12) {
         m.psnrDb = 99.0;
@@ -750,16 +771,23 @@ Status decodeTextureBlock(
     }
 
     const std::span<const uint8_t> innerPayload = payload.subspan(sizeof(gpu::TextureBlockHeader));
-    std::vector<uint8_t> splitBuf(output.size());
 
     if (innerMode == gpu::kBlockModeStoredRaw) {
         if (innerPayload.size() != output.size()) {
             return Status::error(ErrorCode::CorruptedStream, "Texture inner StoredRaw size mismatch");
         }
-        if (!innerPayload.empty()) {
-            bulkCopyBytes(splitBuf.data(), innerPayload.data(), innerPayload.size());
-        }
-    } else if (innerMode == gpu::kBlockModeFast) {
+        // Reassemble straight from the payload: no intermediate copy.
+        textureReassembleStreams(fmt, innerPayload, output);
+        return Status::ok();
+    }
+
+    uint8_t* const scratch =
+        detail::threadScratch(detail::ScratchSlot::Texture, output.size() + detail::lz::kWildSlack);
+    if (scratch == nullptr) {
+        return Status::error(ErrorCode::InternalError, "Texture decode scratch allocation failed");
+    }
+    const std::span<uint8_t> splitBuf(scratch, output.size());
+    if (innerMode == gpu::kBlockModeFast) {
         Status st = decodeFastBlock(innerPayload, splitBuf);
         if (!st.isOk()) return st;
     } else if (innerMode == gpu::kBlockModeBalanced) {

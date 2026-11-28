@@ -1,5 +1,19 @@
 # CyFold Version History
 
+## Unreleased
+
+Changes since 0.1.0, not yet assigned a version number. Frames written with `Profile::Auto` (profile id 4) cannot be read by 0.1.0 decoders; all other frames stay readable both ways.
+
+- Security: GPU shaders validate every Structured/Texture/Balanced/Fast field with overflow-safe 32-bit bounds and reject what the CPU rejects (an untrusted `filteredSize` could previously write out of bounds); `VulkanRunner` checks every `VkResult`, handles device loss and verifies XXH64 on readback; dispatch plans are split by block mode and device limits.
+- Strict directory validation: `directoryOffset == 48`, full-size non-final blocks, aligned, ordered and non-overlapping payloads.
+- Streaming API: `frameDirectoryBytes`, `inspectFrameDirectory`, `decodeBlock`, `decompressBlock(FrameInfo, ...)`, parallel `decompressToBuffer(..., IJobSystem&)`, `DecodeLimits::streaming()`, `releaseThreadDecodeScratch()`.
+- Decode speed on real data (one core): Fast about 2.4× faster, Balanced about 2.3× faster, XXH64 about 3.3× faster; no heap allocation per block.
+- `Profile::Auto`, `CompressOptions::minSavingsPercent` and `autoSlowerModeMinGainPercent`.
+- `DefaultJobSystem` is a persistent pool; task exceptions are rethrown on the caller instead of terminating.
+- Fixed: quadratic Balanced optimal parser on long runs, explicit BitPackRle failing on 64 KiB blocks, invalid profiles accepted by `compress`, CLI crashes on bad numeric options and unchecked write errors, AVX-512 detection without AVX2, cross-platform encoder determinism (integer cost models, `-ffp-contract=off`).
+- SIMD translation units no longer use `/arch:AVX512` / `-mavx512f`; intrinsic functions are targeted individually.
+- Texture RDO accounts for alpha (BC1 3-colour mode, BC7 mode 6) and only modifies exactly decodable blocks (BC1, BC4, BC5, BC7 mode 6); ASTC and other BC7 modes are stored losslessly.
+
 ## 0.1.0 (2026-11-28)
 - Initial standalone C++20 + Slang GPU-native compression library.
 - Container format `.cyfold` v1 (independent 16 KB / 32 KB / 64 KB blocks, 16-byte aligned `BlockDirectory`, XXH64 checksums, random block access).

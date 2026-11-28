@@ -5,7 +5,7 @@ description: Comprendre l’en-tête version 1, le répertoire et les modes des 
 section: Référence
 parent: overview
 order: 60
-sourceRevision: 1
+sourceRevision: 2
 previous: integration
 next: troubleshooting
 ---
@@ -31,7 +31,7 @@ Les deux mots de signature sont `0x4F465943` et `0x0100444C`. Utilisez `inspectF
 | `0`, `4` | `magic0`, `magic1` | Signature et version |
 | `8` | `uncompressedSizeLo/Hi` | Taille totale de sortie sur 64 bits |
 | `16`, `20` | `blockSize`, `blockCount` | Organisation des blocs |
-| `24` | `profileAndFlags` | Profil sur les bits 0–7, niveau sur 8–15, indicateurs sur 16–31 |
+| `24` | `profileAndFlags` | Profil sur les bits 0–7 (Fast 0, Balanced 1, Structured 2, Texture 3, Auto 4), niveau sur 8–15, indicateurs sur 16–31 |
 | `28` | `extraParam` | Stride Structured ou format de texture |
 | `32` | `checksumLo/Hi` | XXH64 de la trame décompressée |
 | `40` | `directoryOffset` | Position du répertoire, 48 en v1 |
@@ -43,8 +43,10 @@ Une entrée vide possède zéro bloc. Les tailles standard sont 16384, 32768 et 
 
 Chaque `BlockDesc` de 32 octets contient un offset compressé sur 64 bits, les tailles compressée et décompressée, un offset de sortie sur 64 bits, le mode et les paramètres du codec, et une somme de contrôle sur 32 bits. Les offsets sont relatifs au début de la trame complète.
 
-Le mode 0 est `StoredRaw` ; 1 correspond à Fast ; 2 à Balanced ; 3 à Structured ; 4 à Texture. Le profil de la trame est distinct du mode réel de stockage d’un bloc. Un bloc peut rester brut lorsque la compression ne réduit pas sa charge.
+Le mode 0 est `StoredRaw` ; 1 correspond à Fast ; 2 à Balanced ; 3 à Structured ; 4 à Texture. Le profil de la trame est distinct du mode réel de stockage d’un bloc. Un bloc peut rester brut lorsque la compression ne réduit pas sa charge, ou ne fait pas gagner `minSavingsPercent`. Les trames écrites avec le profil Auto mélangent les modes de blocs.
 
-Fast sépare offsets, jetons, longueurs supplémentaires et littéraux. Balanced associe LZ77 à 32 voies rANS et une échelle de fréquence sur 12 bits. Structured indique les filtres et le stride avant une charge interne. Texture indique le format et le nombre de blocs avant sa charge à flux séparés.
+Les décodeurs imposent strictement cette organisation : `directoryOffset` vaut 48, chaque bloc sauf le dernier contient exactement `blockSize` octets, et les offsets des charges sont alignés sur 4 octets, croissants et sans chevauchement. Une trame qui enfreint ces règles est rejetée.
+
+Fast sépare offsets, jetons, longueurs supplémentaires et littéraux. Balanced associe LZ77 à 32 voies rANS et une échelle de fréquence sur 12 bits. Structured indique les filtres et le stride avant une charge interne ; les encodeurs actuels renoncent à BitPackRle lorsqu’il agrandirait un bloc. Texture indique le format et le nombre de blocs avant sa charge à flux séparés.
 
 Utilisez l’encodeur de la bibliothèque pour produire les trames et son décodeur pour assurer la compatibilité. `docs/FormatSpec.md` dans le dépôt détaille les champs ; les déclarations et la validation du décodeur définissent l’implémentation actuelle. Les sommes de contrôle assurent l’intégrité, pas le chiffrement ni l’authentification.

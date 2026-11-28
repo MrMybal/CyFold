@@ -1,5 +1,5 @@
 // CyFold GPU Compute Decoder — Fast Profile (Split-Stream LZ + 16 KB Shared-Memory Ring Cache)
-// 1 workgroup (32 threads) per independent 64 KB block -> vkCmdDispatch(blockCount, 1, 1)
+// 1 workgroup (32 threads) per independent <= 64 KB block. Owns StoredRaw + Fast blocks (see shaderOwnsMode).
 
 import CyFoldShared;
 
@@ -49,9 +49,10 @@ uint decodeFastWithRingCache(uint payloadOff, uint payloadSize, uint dstBase, ui
     uint matchCount = cyfold::readU32Unaligned(gCompressed, payloadOff + 8u);
     uint extraLenBytes = cyfold::readU32Unaligned(gCompressed, payloadOff + 12u);
 
-    uint offsetBytes = cyfold::alignUp4(matchCount * 2u);
-    uint totalNeeded = 16u + offsetBytes + tokenCount + extraLenBytes + literalCount;
-    if (totalNeeded > payloadSize) return 102u;
+    uint offsetBytes = 0u;
+    if (!cyfold::fastStreamsFit(payloadSize, tokenCount, literalCount, matchCount, extraLenBytes, offsetBytes)) {
+        return 102u;
+    }
 
     uint offsetsPtr = payloadOff + 16u;
     uint tokensPtr = offsetsPtr + offsetBytes;
@@ -249,17 +250,29 @@ uint decodeFastWithRingCache(uint payloadOff, uint payloadSize, uint dstBase, ui
 [shader("compute")]
 [numthreads(32, 1, 1)]
 void csDecodeFast(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadID) {
-    uint blockIdx = gDispatch.firstBlockIndex + groupId.x;
-    if (blockIdx >= gDispatch.blockCount) return;
-
     uint tid = localId.x;
+    uint errCount = 0u;
+    uint errStride = 0u;
+    gErrorFlags.GetDimensions(errCount, errStride);
+
+    uint blockIdx = 0u;
+    if (!cyfold::resolveBlockIndex(gDispatch, groupId.x, errCount, blockIdx)) return;
+
+    uint err = cyfold::checkDirectoryEntry(
+        gDispatch, cyfold::bufferBytes(gCompressed), cyfold::bufferBytesRW(gOutput), blockIdx);
+    if (err != 0u) {
+        if (tid == 0u) gErrorFlags[blockIdx] = err;
+        return;
+    }
+
     cyfold::gpu::BlockDesc desc =
         cyfold::loadBlockDesc(gCompressed, gDispatch.directoryOffset, blockIdx);
     uint mode = cyfold::readBlockMode(desc);
+    if (!cyfold::shaderOwnsMode(cyfold::kShaderIdFast, mode)) return; // routed to another shader
 
-    if (desc.compressedOffsetLo + desc.compressedSize > gDispatch.frameByteSize ||
-        desc.uncompressedOffsetLo + desc.uncompressedSize > gDispatch.outputByteSize) {
-        if (tid == 0u) gErrorFlags[blockIdx] = 1u;
+    err = cyfold::validateBlockRanges(gDispatch, desc);
+    if (err != 0u) {
+        if (tid == 0u) gErrorFlags[blockIdx] = err;
         return;
     }
 
@@ -276,14 +289,10 @@ void csDecodeFast(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadID) 
         return;
     }
 
-    if (mode == cyfold::gpu::kBlockModeFast) {
-        if (tid == 0u) {
-            gErrorFlags[blockIdx] = decodeFastWithRingCache(
-                desc.compressedOffsetLo, desc.compressedSize,
-                desc.uncompressedOffsetLo, desc.uncompressedSize);
-        }
-        return;
+    // mode == kBlockModeFast
+    if (tid == 0u) {
+        gErrorFlags[blockIdx] = decodeFastWithRingCache(
+            desc.compressedOffsetLo, desc.compressedSize,
+            desc.uncompressedOffsetLo, desc.uncompressedSize);
     }
-
-    if (tid == 0u) gErrorFlags[blockIdx] = 3u;
 }

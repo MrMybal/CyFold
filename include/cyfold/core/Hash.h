@@ -1,5 +1,6 @@
 #pragma once
 
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -17,12 +18,13 @@ public:
     static constexpr uint64_t kPrime5 = 0x27D4EB2F165667C5ULL;
 
     [[nodiscard]] static uint64_t hash(const void* data, size_t len, uint64_t seed = 0ULL) noexcept {
+        // Length-driven loops: no pointer is ever formed past one-past-the-end (and nullptr+0 is
+        // never offset), which keeps the function free of UB for empty / null inputs.
         const auto* p = static_cast<const uint8_t*>(data);
-        const uint8_t* const end = p + len;
+        size_t remaining = len;
         uint64_t h64 = 0ULL;
 
-        if (len >= 32u) {
-            const uint8_t* const limit = end - 32u;
+        if (remaining >= 32u) {
             uint64_t v1 = seed + kPrime1 + kPrime2;
             uint64_t v2 = seed + kPrime2;
             uint64_t v3 = seed;
@@ -30,14 +32,12 @@ public:
 
             do {
                 v1 = round(v1, readLe64(p));
-                p += 8;
-                v2 = round(v2, readLe64(p));
-                p += 8;
-                v3 = round(v3, readLe64(p));
-                p += 8;
-                v4 = round(v4, readLe64(p));
-                p += 8;
-            } while (p <= limit);
+                v2 = round(v2, readLe64(p + 8));
+                v3 = round(v3, readLe64(p + 16));
+                v4 = round(v4, readLe64(p + 24));
+                p += 32;
+                remaining -= 32u;
+            } while (remaining >= 32u);
 
             h64 = rotl64(v1, 1) + rotl64(v2, 7) + rotl64(v3, 12) + rotl64(v4, 18);
             h64 = mergeRound(h64, v1);
@@ -50,23 +50,26 @@ public:
 
         h64 += static_cast<uint64_t>(len);
 
-        while (p + 8u <= end) {
+        while (remaining >= 8u) {
             const uint64_t k1 = round(0ULL, readLe64(p));
             h64 ^= k1;
             h64 = rotl64(h64, 27) * kPrime1 + kPrime4;
             p += 8;
+            remaining -= 8u;
         }
 
-        if (p + 4u <= end) {
+        if (remaining >= 4u) {
             h64 ^= static_cast<uint64_t>(readLe32(p)) * kPrime1;
             h64 = rotl64(h64, 23) * kPrime2 + kPrime3;
             p += 4;
+            remaining -= 4u;
         }
 
-        while (p < end) {
+        while (remaining > 0u) {
             h64 ^= static_cast<uint64_t>(*p) * kPrime5;
             h64 = rotl64(h64, 11) * kPrime1;
             ++p;
+            --remaining;
         }
 
         return avalanche(h64);
@@ -81,16 +84,24 @@ private:
         return (x << r) | (x >> (64u - r));
     }
 
+    // memcpy loads compile to a single (unaligned) load; byte-swapped only on big-endian hosts.
     [[nodiscard]] static uint32_t readLe32(const uint8_t* p) noexcept {
-        return static_cast<uint32_t>(p[0]) |
-               (static_cast<uint32_t>(p[1]) << 8u) |
-               (static_cast<uint32_t>(p[2]) << 16u) |
-               (static_cast<uint32_t>(p[3]) << 24u);
+        uint32_t v;
+        std::memcpy(&v, p, sizeof(v));
+        if constexpr (std::endian::native == std::endian::big) {
+            v = ((v & 0x000000FFu) << 24u) | ((v & 0x0000FF00u) << 8u) |
+                ((v & 0x00FF0000u) >> 8u) | ((v & 0xFF000000u) >> 24u);
+        }
+        return v;
     }
 
     [[nodiscard]] static uint64_t readLe64(const uint8_t* p) noexcept {
-        return static_cast<uint64_t>(readLe32(p)) |
-               (static_cast<uint64_t>(readLe32(p + 4)) << 32u);
+        uint64_t v;
+        std::memcpy(&v, p, sizeof(v));
+        if constexpr (std::endian::native == std::endian::big) {
+            v = (static_cast<uint64_t>(readLe32(p)) | (static_cast<uint64_t>(readLe32(p + 4)) << 32u));
+        }
+        return v;
     }
 
     [[nodiscard]] static constexpr uint64_t round(uint64_t acc, uint64_t input) noexcept {

@@ -1,5 +1,9 @@
 #include "cyfold/codec/BalancedCodec.h"
 
+#include "../core/FixedMath.h"
+#include "../core/Scratch.h"
+#include "LzCopy.h"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -56,6 +60,24 @@ inline uint32_t matchLength(const uint8_t* src, uint32_t pos, uint32_t cand, uin
     }
     return len;
 }
+
+// Same as matchLength but never scans past `cap` bytes (bounds the optimal parser's work on long runs).
+inline uint32_t matchLengthCapped(const uint8_t* src, uint32_t pos, uint32_t cand, uint32_t n, uint32_t cap) noexcept {
+    const uint32_t maxLen = std::min<uint32_t>(n - pos, cap);
+    uint32_t len = 0u;
+    while (len + 4u <= maxLen && readLe32(src + cand + len) == readLe32(src + pos + len)) {
+        len += 4u;
+    }
+    while (len < maxLen && src[cand + len] == src[pos + len]) {
+        ++len;
+    }
+    return len;
+}
+
+// Optimal parser: matches at least this long are taken greedily and the covered positions are skipped,
+// which keeps the DP linear on long runs (zeros, repeated records) instead of O(n^2).
+inline constexpr uint32_t kOptNiceLen = 256u;
+inline constexpr uint32_t kOptScanCap = 1024u;
 
 struct Sequence {
     uint32_t litStart = 0u;
@@ -171,11 +193,13 @@ struct EntropyCostModel {
             for (uint8_t b : data) {
                 ++hist[b];
             }
-            const double total = static_cast<double>(data.size()) + 16.0;
+            // cost = -log2((h + 0.5) / (N + 16)) in Q8, computed with integers only so that the
+            // optimal parser makes identical decisions on every platform / libm.
+            const uint32_t logTotal = detail::log2Q8(2ULL * data.size() + 32ULL);
             for (uint32_t s = 0u; s < 256u; ++s) {
-                const double p = (static_cast<double>(hist[s]) + 0.5) / total;
-                const double bits = std::clamp(-std::log2(p), 0.25, 12.0);
-                dst[s] = static_cast<uint32_t>(bits * 256.0 + 0.5);
+                const uint32_t logCount = detail::log2Q8(2ULL * hist[s] + 1ULL);
+                const uint32_t bitsQ8 = logTotal > logCount ? logTotal - logCount : 0u;
+                dst[s] = std::clamp<uint32_t>(bitsQ8, 64u, 12u * 256u);
             }
         };
 
@@ -548,9 +572,9 @@ void parseOptimalDp(
         for (uint32_t ri = 0u; ri < 3u; ++ri) {
             const uint32_t off = curRep.r[ri];
             if (off > 0u && off <= pos) {
-                const uint32_t len = matchLength(src, pos, pos - off, n);
+                const uint32_t len = matchLengthCapped(src, pos, pos - off, n, kOptScanCap);
                 if (len >= 3u) {
-                    const uint32_t capped = std::min<uint32_t>(len, 512u);
+                    const uint32_t capped = len;
                     if (capped > bestLenFound) {
                         bestLenFound = capped;
                     }
@@ -574,7 +598,7 @@ void parseOptimalDp(
             if (cand < pos) {
                 const uint32_t off = pos - static_cast<uint32_t>(cand);
                 if (off <= 65535u) {
-                    const uint32_t len = matchLength(src, pos, cand, n);
+                    const uint32_t len = matchLengthCapped(src, pos, cand, n, kOptScanCap);
                     if (len > longestChainLen) {
                         const uint32_t startL = std::max<uint32_t>(3u, longestChainLen + 1u);
                         const uint32_t prefixLimit = std::min<uint32_t>(len, 24u);
@@ -596,6 +620,19 @@ void parseOptimalDp(
         }
 
         chain.insert(src, pos);
+
+        // Long-match skip: the long match edge has been relaxed above; positions it covers are only
+        // indexed (not expanded), so the DP stays O(n) on long runs.
+        const uint32_t longest = std::max(bestLenFound, longestChainLen);
+        if (longest >= kOptNiceLen) {
+            const uint32_t skipEnd = pos + longest;
+            for (uint32_t q = pos + 1u; q < skipEnd; ++q) {
+                if (q < limit) {
+                    chain.insert(src, q);
+                }
+            }
+            pos = skipEnd - 1u;
+        }
     }
 
     // Reconstruct optimal path backwards from n -> 0.
@@ -748,11 +785,19 @@ Status decodeBalancedBlock(
         return Status::error(ErrorCode::TruncatedInput, "Balanced block extraBytes out of bounds");
     }
 
-    // Decode all 4 entropy streams using 32-way SIMD rANS.
-    std::vector<uint8_t> literals(litCount);
-    std::vector<uint8_t> litLenCodes(seqCount);
-    std::vector<uint8_t> matchLenCodes(seqCount);
-    std::vector<uint8_t> offsetCodes(seqCount);
+    // Decode all 4 entropy streams using 32-way SIMD rANS into the per-thread scratch buffer (no heap
+    // allocation per block). Literals get detail::lz::kWildSlack bytes of padding so literal runs can
+    // be copied with fixed 16-byte chunks.
+    const size_t litBytes = static_cast<size_t>(litCount) + detail::lz::kWildSlack;
+    uint8_t* const scratch =
+        detail::threadScratch(detail::ScratchSlot::Balanced, litBytes + 3u * static_cast<size_t>(seqCount));
+    if (scratch == nullptr) {
+        return Status::error(ErrorCode::InternalError, "Balanced decode scratch allocation failed");
+    }
+    const std::span<uint8_t> literals(scratch, litCount);
+    const std::span<uint8_t> litLenCodes(scratch + litBytes, seqCount);
+    const std::span<uint8_t> matchLenCodes(litLenCodes.data() + seqCount, seqCount);
+    const std::span<uint8_t> offsetCodes(matchLenCodes.data() + seqCount, seqCount);
 
     Status st = decodeRans32(payload.subspan(offLit, szLit), literals);
     if (!st.isOk()) return st;
@@ -762,6 +807,10 @@ Status decodeBalancedBlock(
     if (!st.isOk()) return st;
     st = decodeRans32(payload.subspan(offOC, szOC), offsetCodes);
     if (!st.isOk()) return st;
+    // Wild literal copies may read the padding: clear it so a block that fails half-way can never
+    // expose bytes left in this thread's scratch by an earlier decode.
+    std::memset(scratch + litCount, 0, detail::lz::kWildSlack);
+    const size_t litAvailEnd = litBytes; // readable bytes from literals.data()
 
     const uint8_t* const extraPtr = base + offExtra;
     uint8_t* const out = output.data();
@@ -784,7 +833,8 @@ Status decodeBalancedBlock(
             return Status::error(ErrorCode::CorruptedStream, "Balanced literal run out of bounds");
         }
         if (litLen > 0u) {
-            bulkCopyBytes(out + outPos, literals.data() + litCursor, litLen);
+            detail::lz::copyLiterals(out + outPos, literals.data() + litCursor, litLen, outCap - outPos,
+                                     litAvailEnd - litCursor);
             litCursor += litLen;
             outPos += litLen;
         }
@@ -840,7 +890,7 @@ Status decodeBalancedBlock(
         if (matchLen > outCap - outPos) {
             return Status::error(ErrorCode::CorruptedStream, "Balanced match exceeds block bounds");
         }
-        matchCopyBytes(out + outPos, offset, matchLen);
+        detail::lz::copyMatch(out + outPos, offset, matchLen, outCap - outPos);
         outPos += matchLen;
     }
 
@@ -849,7 +899,7 @@ Status decodeBalancedBlock(
         return Status::error(ErrorCode::CorruptedStream, "Balanced trailing literals out of bounds");
     }
     if (trailingLitLen > 0u) {
-        bulkCopyBytes(out + outPos, literals.data() + litCursor, trailingLitLen);
+        std::memcpy(out + outPos, literals.data() + litCursor, trailingLitLen);
         litCursor += trailingLitLen;
         outPos += trailingLitLen;
     }

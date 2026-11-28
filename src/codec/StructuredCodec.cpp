@@ -1,5 +1,9 @@
 #include "cyfold/codec/StructuredCodec.h"
 
+#include "../core/FixedMath.h"
+#include "../core/Scratch.h"
+#include "LzCopy.h"
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -114,29 +118,39 @@ Status encodeWithInner(
     return Status::ok();
 }
 
-void applyForwardFilters(
+// Applies the forward filters and returns the mask that was actually applied. BitPackRle is dropped
+// when it would expand the data: the filtered stream then never exceeds the block size (inner
+// encoders accept at most kMaxBlockSize bytes) and GPU decoders can always reconstruct in place.
+uint8_t applyForwardFilters(
     std::span<const uint8_t> input,
     uint8_t filterMask,
     uint32_t stride,
     std::vector<uint8_t>& outFiltered) {
     std::vector<uint8_t> cur(input.begin(), input.end());
     std::vector<uint8_t> tmp(input.size());
+    uint8_t applied = 0u;
 
     if ((filterMask & gpu::kStructuredFilterDeltaZigZag) != 0u) {
         deltaZigZagEncode(cur, tmp, stride);
         cur.swap(tmp);
+        applied = static_cast<uint8_t>(applied | gpu::kStructuredFilterDeltaZigZag);
     }
     if ((filterMask & gpu::kStructuredFilterBitPackRle) != 0u && (stride == 2u || stride == 4u)) {
         std::vector<uint8_t> packed;
         bitPackRleEncode(cur, stride, packed);
-        cur.swap(packed);
+        if (packed.size() <= cur.size()) {
+            cur.swap(packed);
+            applied = static_cast<uint8_t>(applied | gpu::kStructuredFilterBitPackRle);
+        }
     }
     if ((filterMask & gpu::kStructuredFilterByteShuffle) != 0u) {
         tmp.resize(cur.size());
         byteShuffle(cur, tmp, stride);
         cur.swap(tmp);
+        applied = static_cast<uint8_t>(applied | gpu::kStructuredFilterByteShuffle);
     }
     outFiltered = std::move(cur);
+    return applied;
 }
 
 // Fast O(N) compressibility score (estimated compressed byte cost using 1st-order entropy + adjacent run bonus).
@@ -164,19 +178,21 @@ double estimateCompressedBytesFast(std::span<const uint8_t> data) noexcept {
         ++samples;
     }
 
-    const double invTotal = 1.0 / static_cast<double>(samples);
-    double entropyBits = 0.0;
+    // Integer-only estimate (deterministic across compilers / libm / FMA contraction):
+    // entropyBitsQ8 = sum c * (log2(samples) - log2(c)) / samples.
+    const uint32_t logSamples = detail::log2Q8(samples);
+    uint64_t weighted = 0u;
     for (uint32_t c : hist) {
         if (c > 0u) {
-            const double p = static_cast<double>(c) * invTotal;
-            entropyBits -= p * std::log2(p);
+            weighted += static_cast<uint64_t>(c) * (logSamples - detail::log2Q8(c));
         }
     }
-
-    // Adjacent-repeat runs compress much better under LZ77 than pure 0th-order entropy predicts.
-    const double runFrac = static_cast<double>(runs) * invTotal;
-    const double effectiveBits = entropyBits * (1.0 - 0.55 * runFrac);
-    return static_cast<double>(n) * (effectiveBits / 8.0);
+    const uint64_t entropyBitsQ8 = weighted / samples;
+    // Adjacent-repeat runs compress much better under LZ77 than pure 0th-order entropy predicts:
+    // effectiveBits = entropyBits * (1 - 0.55 * runs/samples)  (0.55 ~= 141/256).
+    const uint64_t runDiscountQ8 = (static_cast<uint64_t>(runs) * 141u) / samples;
+    const uint64_t effectiveBitsQ16 = entropyBitsQ8 * (256u - std::min<uint64_t>(runDiscountQ8, 256u));
+    return static_cast<double>((static_cast<uint64_t>(n) * effectiveBitsQ16) >> 19u); // / (8 * 65536)
 }
 
 } // namespace
@@ -518,9 +534,9 @@ Status encodeStructuredBlock(
     if (!isAuto) {
         const uint8_t mask = static_cast<uint8_t>(options.structuredFilterMask & 0x07u);
         std::vector<uint8_t> filtered;
-        applyForwardFilters(input, mask, stride, filtered);
-        outFilterMask = mask;
-        return encodeWithInner(filtered, mask, stride, options.level, preferredInner, outPayload);
+        const uint8_t applied = applyForwardFilters(input, mask, stride, filtered);
+        outFilterMask = applied;
+        return encodeWithInner(filtered, applied, stride, options.level, preferredInner, outPayload);
     }
 
     // Auto mode: rank deterministic pre-filter candidates with fast O(N) entropy/run estimator,
@@ -546,8 +562,7 @@ Status encodeStructuredBlock(
     scored.reserve(candidateMasks.size());
     for (uint8_t mask : candidateMasks) {
         ScoredCandidate sc{};
-        sc.mask = mask;
-        applyForwardFilters(input, mask, stride, sc.filtered);
+        sc.mask = applyForwardFilters(input, mask, stride, sc.filtered);
         sc.estBytes = estimateCompressedBytesFast(sc.filtered);
         scored.push_back(std::move(sc));
     }
@@ -604,49 +619,78 @@ Status decodeStructuredBlock(
     if (filteredSize > kMaxBlockSize + 4096u) {
         return Status::error(ErrorCode::CorruptedHeader, "Structured block filteredSize exceeds limit");
     }
-    if ((filterMask & gpu::kStructuredFilterBitPackRle) == 0u && filteredSize != output.size()) {
+    const std::span<const uint8_t> innerPayload = payload.subspan(sizeof(gpu::StructuredBlockHeader));
+
+    const bool doUnshuffle = (filterMask & gpu::kStructuredFilterByteShuffle) != 0u;
+    const bool doUnpack = (filterMask & gpu::kStructuredFilterBitPackRle) != 0u && (stride == 2u || stride == 4u);
+    const bool doUndelta = (filterMask & gpu::kStructuredFilterDeltaZigZag) != 0u;
+    const uint32_t stageCount = (doUnshuffle ? 1u : 0u) + (doUnpack ? 1u : 0u) + (doUndelta ? 1u : 0u);
+    if (!doUnpack && filteredSize != output.size()) {
         return Status::error(ErrorCode::OutputSizeMismatch, "Structured filteredSize != output size");
     }
 
-    const std::span<const uint8_t> innerPayload = payload.subspan(sizeof(gpu::StructuredBlockHeader));
-    std::vector<uint8_t> cur(filteredSize);
+    // Ping-pong through two per-thread scratch buffers; the last stage writes straight into `output`
+    // and an unfiltered block decodes its inner payload directly into `output` (no copy at all).
+    const size_t scratchBytes = std::max<size_t>(filteredSize, output.size()) + detail::lz::kWildSlack;
+    uint8_t* const bufA = stageCount > 0u ? detail::threadScratch(detail::ScratchSlot::StructuredA, scratchBytes) : nullptr;
+    uint8_t* const bufB = stageCount > 1u ? detail::threadScratch(detail::ScratchSlot::StructuredB, scratchBytes) : nullptr;
+    if ((stageCount > 0u && bufA == nullptr) || (stageCount > 1u && bufB == nullptr)) {
+        return Status::error(ErrorCode::InternalError, "Structured decode scratch allocation failed");
+    }
 
+    const std::span<uint8_t> innerOut = stageCount == 0u ? output.first(filteredSize) : std::span<uint8_t>(bufA, filteredSize);
     if (innerMode == gpu::kBlockModeStoredRaw) {
         if (innerPayload.size() != filteredSize) {
             return Status::error(ErrorCode::CorruptedStream, "Structured inner StoredRaw size mismatch");
         }
         if (filteredSize > 0u) {
-            bulkCopyBytes(cur.data(), innerPayload.data(), filteredSize);
+            std::memcpy(innerOut.data(), innerPayload.data(), filteredSize);
         }
     } else if (innerMode == gpu::kBlockModeFast) {
-        Status st = decodeFastBlock(innerPayload, cur);
+        Status st = decodeFastBlock(innerPayload, innerOut);
         if (!st.isOk()) return st;
     } else if (innerMode == gpu::kBlockModeBalanced) {
-        Status st = decodeBalancedBlock(innerPayload, cur);
+        Status st = decodeBalancedBlock(innerPayload, innerOut);
         if (!st.isOk()) return st;
     } else {
         return Status::error(ErrorCode::UnsupportedProfile, "Structured invalid innerMode");
     }
+    if (stageCount == 0u) {
+        return Status::ok();
+    }
 
     // Apply inverse filters in reverse order: Unshuffle -> UnBitPackRle -> UnDeltaZigZag.
-    if ((filterMask & gpu::kStructuredFilterByteShuffle) != 0u) {
-        std::vector<uint8_t> tmp(cur.size());
-        byteUnshuffle(cur, tmp, stride);
-        cur.swap(tmp);
+    std::span<uint8_t> cur = innerOut;
+    uint32_t stage = 0u;
+    auto nextDst = [&](size_t bytes) -> std::span<uint8_t> {
+        ++stage;
+        if (stage == stageCount) {
+            return output.first(bytes);
+        }
+        uint8_t* const other = (cur.data() == bufA) ? bufB : bufA;
+        return std::span<uint8_t>(other, bytes);
+    };
+
+    if (doUnshuffle) {
+        const std::span<uint8_t> dst = nextDst(cur.size());
+        if (dst.size() != cur.size()) {
+            return Status::error(ErrorCode::OutputSizeMismatch, "Structured decoded size mismatch");
+        }
+        byteUnshuffle(cur, dst, stride);
+        cur = dst;
     }
-    if ((filterMask & gpu::kStructuredFilterBitPackRle) != 0u && (stride == 2u || stride == 4u)) {
-        std::vector<uint8_t> unpacked(output.size());
-        Status st = bitPackRleDecode(cur, stride, unpacked);
+    if (doUnpack) {
+        const std::span<uint8_t> dst = nextDst(output.size());
+        Status st = bitPackRleDecode(cur, stride, dst);
         if (!st.isOk()) return st;
-        cur.swap(unpacked);
+        cur = dst;
     }
     if (cur.size() != output.size()) {
         return Status::error(ErrorCode::OutputSizeMismatch, "Structured decoded size mismatch");
     }
-    if ((filterMask & gpu::kStructuredFilterDeltaZigZag) != 0u) {
-        deltaZigZagDecode(cur, output, stride);
-    } else if (!cur.empty()) {
-        bulkCopyBytes(output.data(), cur.data(), cur.size());
+    if (doUndelta) {
+        const std::span<uint8_t> dst = nextDst(output.size());
+        deltaZigZagDecode(cur, dst, stride);
     }
 
     return Status::ok();

@@ -102,6 +102,30 @@ uint32_t packBlockMode(BlockCodecMode mode, uint8_t subMode, uint8_t p0, uint8_t
            (static_cast<uint32_t>(p1) << 24u);
 }
 
+// True when `payloadBytes` is strictly smaller than `rawBytes` and saves at least minSavingsPercent.
+inline bool savesEnough(size_t payloadBytes, size_t rawBytes, uint8_t minSavingsPercent) noexcept {
+    if (payloadBytes >= rawBytes) {
+        return false;
+    }
+    return static_cast<uint64_t>(payloadBytes) * 100u <=
+           static_cast<uint64_t>(rawBytes) * (100u - static_cast<uint64_t>(minSavingsPercent));
+}
+
+// Decode-speed class of an encoded block: 0 = memcpy, 1 = LZ only, 2 = rANS + LZ.
+inline uint32_t decodeCostClass(BlockCodecMode mode, std::span<const uint8_t> payload) noexcept {
+    switch (mode) {
+        case BlockCodecMode::StoredRaw: return 0u;
+        case BlockCodecMode::Fast: return 1u;
+        case BlockCodecMode::Balanced: return 2u;
+        case BlockCodecMode::Structured: {
+            const uint32_t inner = payload.size() >= sizeof(gpu::StructuredBlockHeader) ? readLe32(payload.data() + 8u) : 0u;
+            return inner == gpu::kBlockModeBalanced ? 2u : 1u;
+        }
+        case BlockCodecMode::Texture: return 2u;
+    }
+    return 2u;
+}
+
 } // namespace
 
 namespace detail {
@@ -135,6 +159,71 @@ Status encodeBlock(
             outMode = BlockCodecMode::Texture;
             return encodeTextureBlock(input, options, outPayload, outSubMode);
         }
+        case Profile::Auto: {
+            // Candidates (deterministic, level-dependent effort): Fast, Balanced (level >= 3) and
+            // Structured with automatic filters (level >= 2; strides 2/4/8 from level 6).
+            struct Candidate {
+                std::vector<uint8_t> payload;
+                BlockCodecMode mode = BlockCodecMode::StoredRaw;
+                uint8_t subMode = 0u;
+                uint8_t param0 = 0u;
+            };
+            Candidate best[3]; // best per decode-cost class (index = class)
+            bool hasBest[3] = {false, false, false};
+            auto offer = [&](Candidate&& c) {
+                const uint32_t cls = decodeCostClass(c.mode, c.payload);
+                if (!hasBest[cls] || c.payload.size() < best[cls].payload.size()) {
+                    best[cls] = std::move(c);
+                    hasBest[cls] = true;
+                }
+            };
+
+            {
+                Candidate c;
+                c.mode = BlockCodecMode::Fast;
+                Status st = encodeFastBlock(input, options.level, c.payload);
+                if (!st.isOk()) return st;
+                offer(std::move(c));
+            }
+            if (options.level >= 3u) {
+                Candidate c;
+                c.mode = BlockCodecMode::Balanced;
+                Status st = encodeBalancedBlock(input, options.level, c.payload);
+                if (!st.isOk()) return st;
+                offer(std::move(c));
+            }
+            if (options.level >= 2u) {
+                const uint8_t strides4[] = {4u};
+                const uint8_t strides248[] = {2u, 4u, 8u};
+                const std::span<const uint8_t> strides =
+                    options.level >= 6u ? std::span<const uint8_t>(strides248) : std::span<const uint8_t>(strides4);
+                for (uint8_t stride : strides) {
+                    CompressOptions so = options;
+                    so.structuredStride = stride;
+                    so.structuredFilterMask = static_cast<uint8_t>(StructuredFilter::Auto);
+                    Candidate c;
+                    c.mode = BlockCodecMode::Structured;
+                    Status st = encodeStructuredBlock(input, so, c.payload, c.subMode, c.param0);
+                    if (!st.isOk()) return st;
+                    offer(std::move(c));
+                }
+            }
+
+            // Prefer the fast-to-decode winner unless the rANS-based one is clearly smaller.
+            uint32_t pick = hasBest[1] ? 1u : 2u;
+            if (hasBest[1] && hasBest[2]) {
+                const uint64_t fastBytes = best[1].payload.size();
+                const uint64_t slowBytes = best[2].payload.size();
+                if (slowBytes * 100u <= fastBytes * (100u - options.autoSlowerModeMinGainPercent)) {
+                    pick = 2u;
+                }
+            }
+            outPayload = std::move(best[pick].payload);
+            outMode = best[pick].mode;
+            outSubMode = best[pick].subMode;
+            outParam0 = best[pick].param0;
+            return Status::ok();
+        }
         default: {
             outPayload.assign(input.begin(), input.end());
             outMode = BlockCodecMode::StoredRaw;
@@ -160,7 +249,7 @@ Status decodeBlockPayload(
                     "StoredRaw block compressedSize does not match uncompressedSize");
             }
             if (desc.uncompressedSize > 0u) {
-                bulkCopyBytes(output.data(), payload.data(), desc.uncompressedSize);
+                std::memcpy(output.data(), payload.data(), desc.uncompressedSize);
             }
             return Status::ok();
         case BlockCodecMode::Fast:
@@ -189,14 +278,19 @@ size_t maxCompressedSize(size_t inputSize, uint32_t blockSize) noexcept {
     return headerBytes + dirBytes + payloadWorst;
 }
 
-Result<FrameInfo> inspectFrame(
-    std::span<const uint8_t> compressed,
-    const DecodeLimits& limits) noexcept {
-    if (compressed.size() < sizeof(gpu::FrameHeader)) {
+namespace {
+
+// Validates the 48-byte FrameHeader and returns it; shared by every parsing entry point.
+Status validateFrameHeader(
+    std::span<const uint8_t> bytes,
+    uint64_t totalFrameBytes,
+    const DecodeLimits& limits,
+    gpu::FrameHeader& outHdr) {
+    if (bytes.size() < sizeof(gpu::FrameHeader) || totalFrameBytes < sizeof(gpu::FrameHeader)) {
         return Status::error(ErrorCode::TruncatedInput, "Compressed buffer smaller than FrameHeader");
     }
 
-    const gpu::FrameHeader hdr = deserializeFrameHeader(compressed.data());
+    const gpu::FrameHeader hdr = deserializeFrameHeader(bytes.data());
     if (hdr.magic0 != gpu::kFrameMagic0 || (hdr.magic1 & 0x00FFFFFFu) != (gpu::kFrameMagic1 & 0x00FFFFFFu)) {
         return Status::error(ErrorCode::InvalidMagic, "Invalid .cyfold frame magic");
     }
@@ -206,7 +300,7 @@ Result<FrameInfo> inspectFrame(
     }
 
     if (limits.verifyHeaderChecksum) {
-        const uint32_t expectedHdrCrc = static_cast<uint32_t>(xxh64(compressed.data(), 44u, 0ULL));
+        const uint32_t expectedHdrCrc = static_cast<uint32_t>(xxh64(bytes.data(), 44u, 0ULL));
         if (hdr.headerChecksum != expectedHdrCrc) {
             return Status::error(ErrorCode::CorruptedHeader, "FrameHeader checksum mismatch");
         }
@@ -228,11 +322,10 @@ Result<FrameInfo> inspectFrame(
             "Frame blockCount exceeds DecodeLimits::maxBlockCount");
     }
 
+    // uncompressedSize <= maxUncompressedBytes: guard the rounding addition against wrap-around.
     const uint64_t expectedBlocks =
-        uncompressedSize == 0ULL
-            ? 0ULL
-            : ((uncompressedSize + static_cast<uint64_t>(hdr.blockSize) - 1ULL) /
-               static_cast<uint64_t>(hdr.blockSize));
+        uncompressedSize == 0ULL ? 0ULL
+                                 : (uncompressedSize / hdr.blockSize + ((uncompressedSize % hdr.blockSize) != 0u ? 1u : 0u));
     if (expectedBlocks != static_cast<uint64_t>(hdr.blockCount)) {
         return Status::error(
             ErrorCode::CorruptedHeader,
@@ -240,9 +333,9 @@ Result<FrameInfo> inspectFrame(
     }
 
     if (limits.maxExpansionRatio > 0u && uncompressedSize > 0ULL) {
-        const uint64_t maxAllowed =
-            static_cast<uint64_t>(compressed.size()) * static_cast<uint64_t>(limits.maxExpansionRatio);
-        if (uncompressedSize > maxAllowed &&
+        const uint64_t maxAllowed = totalFrameBytes * static_cast<uint64_t>(limits.maxExpansionRatio);
+        const bool overflowed = totalFrameBytes != 0u && maxAllowed / totalFrameBytes != limits.maxExpansionRatio;
+        if (!overflowed && uncompressedSize > maxAllowed &&
             uncompressedSize > static_cast<uint64_t>(hdr.blockSize)) {
             return Status::error(
                 ErrorCode::LimitExceeded,
@@ -251,19 +344,43 @@ Result<FrameInfo> inspectFrame(
     }
 
     const uint8_t profileRaw = static_cast<uint8_t>(hdr.profileAndFlags & 0xFFu);
-    if (profileRaw > static_cast<uint8_t>(Profile::Texture)) {
+    if (profileRaw > static_cast<uint8_t>(Profile::Auto)) {
         return Status::error(ErrorCode::UnsupportedProfile, "Unknown profile id in FrameHeader");
     }
 
-    if (hdr.directoryOffset < sizeof(gpu::FrameHeader) ||
-        hdr.directoryOffset > compressed.size()) {
+    // The block directory always follows the header immediately (spec: directoryOffset == 48);
+    // GPU decoders address it with 32-bit word loads, so any other value is rejected.
+    if (hdr.directoryOffset != sizeof(gpu::FrameHeader)) {
         return Status::error(ErrorCode::CorruptedHeader, "Invalid BlockDirectory offset");
     }
 
     const uint64_t dirBytes = static_cast<uint64_t>(hdr.blockCount) * sizeof(gpu::BlockDesc);
-    if (dirBytes > compressed.size() - hdr.directoryOffset) {
+    if (dirBytes > totalFrameBytes - hdr.directoryOffset) {
         return Status::error(ErrorCode::TruncatedInput, "BlockDirectory extends past end of frame");
     }
+
+    outHdr = hdr;
+    return Status::ok();
+}
+
+Result<FrameInfo> parseFrame(
+    std::span<const uint8_t> headerAndDirectory,
+    uint64_t totalFrameBytes,
+    const DecodeLimits& limits) {
+    gpu::FrameHeader hdr{};
+    Status st = validateFrameHeader(headerAndDirectory, totalFrameBytes, limits, hdr);
+    if (!st.isOk()) {
+        return st;
+    }
+
+    const uint64_t dirBytes = static_cast<uint64_t>(hdr.blockCount) * sizeof(gpu::BlockDesc);
+    const uint64_t dirEnd = static_cast<uint64_t>(hdr.directoryOffset) + dirBytes;
+    if (dirEnd > headerAndDirectory.size()) {
+        return Status::error(ErrorCode::TruncatedInput, "BlockDirectory bytes not provided");
+    }
+
+    const uint64_t uncompressedSize = packU64(hdr.uncompressedSizeLo, hdr.uncompressedSizeHi);
+    const uint8_t profileRaw = static_cast<uint8_t>(hdr.profileAndFlags & 0xFFu);
 
     FrameInfo info{};
     info.uncompressedSize = uncompressedSize;
@@ -278,27 +395,32 @@ Result<FrameInfo> inspectFrame(
     info.blocks.resize(hdr.blockCount);
 
     uint64_t runningUncompressed = 0ULL;
-    const uint64_t payloadStartMin = static_cast<uint64_t>(hdr.directoryOffset) + dirBytes;
+    uint64_t nextPayloadMin = dirEnd; // payloads follow the directory, in block order, without overlap
 
     for (uint32_t i = 0u; i < hdr.blockCount; ++i) {
         const size_t entryOffset =
             static_cast<size_t>(hdr.directoryOffset) + static_cast<size_t>(i) * sizeof(gpu::BlockDesc);
-        const gpu::BlockDesc b = deserializeBlockDesc(compressed.data() + entryOffset);
+        const gpu::BlockDesc b = deserializeBlockDesc(headerAndDirectory.data() + entryOffset);
 
         const uint64_t compOff = packU64(b.compressedOffsetLo, b.compressedOffsetHi);
         const uint64_t uncompOff = packU64(b.uncompressedOffsetLo, b.uncompressedOffsetHi);
 
-        if (b.uncompressedSize == 0u || b.uncompressedSize > hdr.blockSize) {
+        // Every block but the last holds exactly blockSize bytes; the last holds the remainder.
+        const uint64_t expectedSize = std::min<uint64_t>(hdr.blockSize, uncompressedSize - runningUncompressed);
+        if (b.uncompressedSize == 0u || b.uncompressedSize != expectedSize) {
             return Status::error(ErrorCode::CorruptedHeader, "Invalid block uncompressedSize");
         }
         if (uncompOff != runningUncompressed) {
             return Status::error(ErrorCode::CorruptedHeader, "Non-contiguous block uncompressedOffset");
         }
-        if (runningUncompressed + b.uncompressedSize > uncompressedSize) {
-            return Status::error(ErrorCode::CorruptedHeader, "Block uncompressed range overflows frame");
+        if ((compOff & 3u) != 0u) {
+            return Status::error(ErrorCode::CorruptedHeader, "Block payload offset not 4-byte aligned");
         }
-        if (compOff < payloadStartMin || compOff > compressed.size() ||
-            static_cast<uint64_t>(b.compressedSize) > compressed.size() - compOff) {
+        if (compOff < nextPayloadMin) {
+            return Status::error(ErrorCode::CorruptedHeader, "Block payloads overlap or are out of order");
+        }
+        if (compOff > totalFrameBytes ||
+            static_cast<uint64_t>(b.compressedSize) > totalFrameBytes - compOff) {
             return Status::error(ErrorCode::TruncatedInput, "Block compressed payload out of bounds");
         }
         const uint32_t mode = b.blockCodecMode & 0xFFu;
@@ -308,6 +430,7 @@ Result<FrameInfo> inspectFrame(
 
         info.blocks[i] = b;
         runningUncompressed += b.uncompressedSize;
+        nextPayloadMin = compOff + b.compressedSize;
     }
 
     if (runningUncompressed != uncompressedSize) {
@@ -315,6 +438,148 @@ Result<FrameInfo> inspectFrame(
     }
 
     return info;
+}
+
+// Decodes block bi of an in-memory frame (payload bounds already validated by parseFrame).
+Status decodeOneBlock(
+    const FrameInfo& info,
+    uint32_t bi,
+    std::span<const uint8_t> payload,
+    std::span<uint8_t> outSlice,
+    const DecodeLimits& limits) {
+    const gpu::BlockDesc& desc = info.blocks[bi];
+    Status st = detail::decodeBlockPayload(payload, desc, outSlice);
+    if (!st.isOk()) {
+        return st;
+    }
+    if (limits.verifyBlockChecksums && (info.flags & kFrameFlagHasBlockChecksums) != 0u) {
+        const uint32_t actualCrc = static_cast<uint32_t>(xxh64(outSlice.data(), desc.uncompressedSize));
+        if (actualCrc != desc.blockChecksum32) {
+            return Status::error(ErrorCode::ChecksumMismatch, "Block XXH64 checksum mismatch");
+        }
+    }
+    return Status::ok();
+}
+
+Result<size_t> decompressFrameInto(
+    const FrameInfo& info,
+    std::span<const uint8_t> compressed,
+    std::span<uint8_t> output,
+    const DecodeLimits& limits,
+    IJobSystem* jobs) {
+    if (output.size() < info.uncompressedSize) {
+        return Status::error(ErrorCode::OutputBufferTooSmall, "Output buffer smaller than uncompressedSize");
+    }
+
+    auto blockSpans = [&](uint32_t bi, std::span<const uint8_t>& payload, std::span<uint8_t>& outSlice) {
+        const gpu::BlockDesc& desc = info.blocks[bi];
+        payload = compressed.subspan(static_cast<size_t>(blockCompressedOffset(desc)), desc.compressedSize);
+        outSlice = output.subspan(static_cast<size_t>(blockUncompressedOffset(desc)), desc.uncompressedSize);
+    };
+
+    if (jobs != nullptr && info.blockCount > 1u) {
+        // Each worker writes only its own block's output range and its own status slot.
+        std::vector<Status> statuses(info.blockCount);
+        jobs->parallelFor(info.blockCount, [&](uint32_t bi) {
+            std::span<const uint8_t> payload;
+            std::span<uint8_t> outSlice;
+            blockSpans(bi, payload, outSlice);
+            statuses[bi] = decodeOneBlock(info, bi, payload, outSlice, limits);
+        });
+        for (auto& s : statuses) {
+            if (!s.isOk()) {
+                return std::move(s);
+            }
+        }
+    } else {
+        for (uint32_t bi = 0u; bi < info.blockCount; ++bi) {
+            std::span<const uint8_t> payload;
+            std::span<uint8_t> outSlice;
+            blockSpans(bi, payload, outSlice);
+            Status st = decodeOneBlock(info, bi, payload, outSlice, limits);
+            if (!st.isOk()) {
+                return st;
+            }
+        }
+    }
+
+    if (limits.verifyFrameChecksum && (info.flags & kFrameFlagHasFrameChecksum) != 0u) {
+        const uint64_t actualHash = xxh64(output.data(), static_cast<size_t>(info.uncompressedSize));
+        if (actualHash != info.frameChecksumXxh64) {
+            return Status::error(ErrorCode::ChecksumMismatch, "Frame XXH64 checksum mismatch");
+        }
+    }
+
+    return static_cast<size_t>(info.uncompressedSize);
+}
+
+} // namespace
+
+Result<FrameInfo> inspectFrame(
+    std::span<const uint8_t> compressed,
+    const DecodeLimits& limits) {
+    return parseFrame(compressed, compressed.size(), limits);
+}
+
+Result<size_t> frameDirectoryBytes(
+    std::span<const uint8_t> header,
+    const DecodeLimits& limits) {
+    gpu::FrameHeader hdr{};
+    // Total frame size is not known yet: validate the header against the largest possible frame.
+    Status st = validateFrameHeader(header, (std::numeric_limits<uint64_t>::max)(), limits, hdr);
+    if (!st.isOk()) {
+        return st;
+    }
+    return static_cast<size_t>(hdr.directoryOffset) +
+           static_cast<size_t>(hdr.blockCount) * sizeof(gpu::BlockDesc);
+}
+
+Result<FrameInfo> inspectFrameDirectory(
+    std::span<const uint8_t> headerAndDirectory,
+    uint64_t totalFrameBytes,
+    const DecodeLimits& limits) {
+    return parseFrame(headerAndDirectory, totalFrameBytes, limits);
+}
+
+Result<size_t> decodeBlock(
+    const FrameInfo& info,
+    uint32_t blockIndex,
+    std::span<const uint8_t> blockPayload,
+    std::span<uint8_t> blockOutput,
+    const DecodeLimits& limits) {
+    if (blockIndex >= info.blockCount || blockIndex >= info.blocks.size()) {
+        return Status::error(ErrorCode::InvalidBlockIndex, "Block index out of range");
+    }
+    const gpu::BlockDesc& desc = info.blocks[blockIndex];
+    if (blockPayload.size() != desc.compressedSize) {
+        return Status::error(ErrorCode::TruncatedInput, "Block payload size != directory compressedSize");
+    }
+    if (blockOutput.size() < desc.uncompressedSize) {
+        return Status::error(ErrorCode::OutputBufferTooSmall, "Block output buffer is too small");
+    }
+    Status st = decodeOneBlock(info, blockIndex, blockPayload, blockOutput.first(desc.uncompressedSize), limits);
+    if (!st.isOk()) {
+        return st;
+    }
+    return static_cast<size_t>(desc.uncompressedSize);
+}
+
+Result<size_t> decompressBlock(
+    const FrameInfo& info,
+    std::span<const uint8_t> compressed,
+    uint32_t blockIndex,
+    std::span<uint8_t> blockOutput,
+    const DecodeLimits& limits) {
+    if (blockIndex >= info.blockCount || blockIndex >= info.blocks.size()) {
+        return Status::error(ErrorCode::InvalidBlockIndex, "Block index out of range");
+    }
+    const gpu::BlockDesc& desc = info.blocks[blockIndex];
+    const uint64_t compOff = blockCompressedOffset(desc);
+    if (compOff > compressed.size() || desc.compressedSize > compressed.size() - compOff) {
+        return Status::error(ErrorCode::TruncatedInput, "Block compressed payload out of bounds");
+    }
+    return decodeBlock(info, blockIndex, compressed.subspan(static_cast<size_t>(compOff), desc.compressedSize),
+                       blockOutput, limits);
 }
 
 Result<std::vector<uint8_t>> compress(
@@ -325,6 +590,12 @@ Result<std::vector<uint8_t>> compress(
     }
     if (options.level < 1u || options.level > 9u) {
         return Status::error(ErrorCode::InvalidArgument, "Compression level must be in [1, 9]");
+    }
+    if (static_cast<uint8_t>(options.profile) > static_cast<uint8_t>(Profile::Auto)) {
+        return Status::error(ErrorCode::InvalidArgument, "Unknown compression profile");
+    }
+    if (options.minSavingsPercent > 99u || options.autoSlowerModeMinGainPercent > 99u) {
+        return Status::error(ErrorCode::InvalidArgument, "Percent options must be in [0, 99]");
     }
 
     // For Texture RDO mode, precondition per block and keep RDO only when it strictly improves size
@@ -434,7 +705,8 @@ Result<std::vector<uint8_t>> compress(
                 }
             }
 
-            if (dst.mode != BlockCodecMode::StoredRaw && dst.payload.size() >= len) {
+            if (dst.mode != BlockCodecMode::StoredRaw &&
+                !savesEnough(dst.payload.size(), len, options.minSavingsPercent)) {
                 const std::span<const uint8_t> rawFinal(
                     finalDecodedInput.data() + offset, len);
                 dst.payload.assign(rawFinal.begin(), rawFinal.end());
@@ -457,8 +729,9 @@ Result<std::vector<uint8_t>> compress(
             return;
         }
 
-        // Strict zero-expansion guarantee: fallback to StoredRaw if encoded payload is not strictly smaller.
-        if (dst.mode != BlockCodecMode::StoredRaw && dst.payload.size() >= len) {
+        // Strict zero-expansion guarantee: fallback to StoredRaw if encoded payload is not strictly
+        // smaller, or does not save at least minSavingsPercent (raw blocks decode at memcpy speed).
+        if (dst.mode != BlockCodecMode::StoredRaw && !savesEnough(dst.payload.size(), len, options.minSavingsPercent)) {
             dst.payload.assign(slice.begin(), slice.end());
             dst.mode = BlockCodecMode::StoredRaw;
             dst.subMode = 0u;
@@ -582,33 +855,7 @@ Result<size_t> decompressBlock(
     if (!infoRes.isOk()) {
         return infoRes.status();
     }
-    const FrameInfo& info = infoRes.value();
-    if (blockIndex >= info.blockCount) {
-        return Status::error(ErrorCode::InvalidBlockIndex, "Block index out of range");
-    }
-
-    const gpu::BlockDesc& desc = info.blocks[blockIndex];
-    if (blockOutput.size() < desc.uncompressedSize) {
-        return Status::error(ErrorCode::OutputBufferTooSmall, "Block output buffer is too small");
-    }
-
-    const uint64_t compOff = packU64(desc.compressedOffsetLo, desc.compressedOffsetHi);
-    const std::span<const uint8_t> payload(compressed.data() + compOff, desc.compressedSize);
-    const std::span<uint8_t> outSlice(blockOutput.data(), desc.uncompressedSize);
-
-    Status st = detail::decodeBlockPayload(payload, desc, outSlice);
-    if (!st.isOk()) {
-        return st;
-    }
-
-    if (limits.verifyBlockChecksums && (info.flags & kFrameFlagHasBlockChecksums) != 0u) {
-        const uint32_t actualCrc = static_cast<uint32_t>(xxh64(outSlice));
-        if (actualCrc != desc.blockChecksum32) {
-            return Status::error(ErrorCode::ChecksumMismatch, "Block XXH64 checksum mismatch");
-        }
-    }
-
-    return static_cast<size_t>(desc.uncompressedSize);
+    return decompressBlock(infoRes.value(), compressed, blockIndex, blockOutput, limits);
 }
 
 Result<size_t> decompressToBuffer(
@@ -619,38 +866,19 @@ Result<size_t> decompressToBuffer(
     if (!infoRes.isOk()) {
         return infoRes.status();
     }
-    const FrameInfo& info = infoRes.value();
-    if (output.size() < info.uncompressedSize) {
-        return Status::error(ErrorCode::OutputBufferTooSmall, "Output buffer smaller than uncompressedSize");
+    return decompressFrameInto(infoRes.value(), compressed, output, limits, nullptr);
+}
+
+Result<size_t> decompressToBuffer(
+    std::span<const uint8_t> compressed,
+    std::span<uint8_t> output,
+    const DecodeLimits& limits,
+    IJobSystem& jobs) {
+    auto infoRes = inspectFrame(compressed, limits);
+    if (!infoRes.isOk()) {
+        return infoRes.status();
     }
-
-    for (uint32_t bi = 0u; bi < info.blockCount; ++bi) {
-        const gpu::BlockDesc& desc = info.blocks[bi];
-        const uint64_t compOff = packU64(desc.compressedOffsetLo, desc.compressedOffsetHi);
-        const uint64_t uncompOff = packU64(desc.uncompressedOffsetLo, desc.uncompressedOffsetHi);
-        const std::span<const uint8_t> payload(compressed.data() + compOff, desc.compressedSize);
-        const std::span<uint8_t> outSlice(output.data() + uncompOff, desc.uncompressedSize);
-
-        Status st = detail::decodeBlockPayload(payload, desc, outSlice);
-        if (!st.isOk()) {
-            return st;
-        }
-        if (limits.verifyBlockChecksums && (info.flags & kFrameFlagHasBlockChecksums) != 0u) {
-            const uint32_t actualCrc = static_cast<uint32_t>(xxh64(outSlice));
-            if (actualCrc != desc.blockChecksum32) {
-                return Status::error(ErrorCode::ChecksumMismatch, "Block XXH64 checksum mismatch");
-            }
-        }
-    }
-
-    if (limits.verifyFrameChecksum && (info.flags & kFrameFlagHasFrameChecksum) != 0u) {
-        const uint64_t actualHash = xxh64(output.data(), static_cast<size_t>(info.uncompressedSize));
-        if (actualHash != info.frameChecksumXxh64) {
-            return Status::error(ErrorCode::ChecksumMismatch, "Frame XXH64 checksum mismatch");
-        }
-    }
-
-    return static_cast<size_t>(info.uncompressedSize);
+    return decompressFrameInto(infoRes.value(), compressed, output, limits, &jobs);
 }
 
 Result<std::vector<uint8_t>> decompress(
@@ -662,7 +890,7 @@ Result<std::vector<uint8_t>> decompress(
     }
     const FrameInfo& info = infoRes.value();
     std::vector<uint8_t> out(static_cast<size_t>(info.uncompressedSize));
-    auto decRes = decompressToBuffer(compressed, out, limits);
+    auto decRes = decompressFrameInto(info, compressed, out, limits, nullptr);
     if (!decRes.isOk()) {
         return decRes.status();
     }

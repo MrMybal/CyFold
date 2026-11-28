@@ -375,6 +375,10 @@ Status decodeRans32(
     switch (activeSimdBackend()) {
 #if defined(CYFOLD_HAS_AVX512_TU)
         case SimdBackend::Avx512:
+            // Bit-identical output either way; pick the faster gather width for this CPU.
+            if (detectCpuFeatures().slowGather512) {
+                return decodeRans32Avx2(encoded, output);
+            }
             return decodeRans32Avx512(encoded, output);
 #endif
 #if defined(CYFOLD_HAS_AVX2_TU)

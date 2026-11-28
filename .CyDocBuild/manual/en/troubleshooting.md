@@ -5,7 +5,7 @@ description: Diagnose build discovery, decode failures and GPU setup.
 section: Guides
 parent: quickstart
 order: 70
-revision: 1
+revision: 2
 previous: format
 next: licensing
 ---
@@ -19,6 +19,7 @@ next: licensing
 | `ChecksumMismatch` | Treat output as invalid. Check transport and storage; recover an intact frame. |
 | `OutputBufferTooSmall` | Inspect the frame and allocate its required output or selected block size. |
 | `InvalidBlockIndex` | Use an index in `[0, blockCount)`; an empty frame has no blocks. |
+| `CorruptedHeader` on a frame from another tool | Version 1 decoders require directory offset 48, full-size non-final blocks and aligned, ordered payloads. Re-encode with the library encoder. |
 | Texture output differs from input | Check whether a positive `rdoLambda` was used; use 0 when exact source-byte restoration is needed. |
 
 Read `result.status().toString()` when a call fails. Successful inspection establishes header/directory validity; it does not prove every compressed payload is valid.
@@ -33,7 +34,7 @@ If `cmake` is not on PATH on Windows, use the CMake executable provided by Visua
 
 If Slang is not found, set `CYFOLD_SLANG_DIR` or `SLANG_DIR` to the SDK containing `slangc`. Point the CLI to the actual directory of compiled `.spv` files. Install a compatible Vulkan driver and verify the device features described in [GPU decompression](doc:gpu#build).
 
-If a dispatch reports block errors, reject that output. Check descriptor bindings, uploaded byte count, buffer allocation sizes and synchronization before comparing an intact frame with the CPU decoder. Reduce the batch size if scratch allocations exceed your memory budget.
+If a block keeps the error value `0xFFFFFFFF`, check that every entry of `plan.dispatches` was executed. If a dispatch reports block errors, reject that output. Check descriptor bindings, uploaded byte count, buffer allocation sizes and synchronization before comparing an intact frame with the CPU decoder. Reduce the batch size if scratch allocations exceed your memory budget.
 
 ## Reading the manual {#manual}
 

@@ -1,8 +1,13 @@
+#include "cyfold/core/SimdConfig.h"
+
+#if defined(CYFOLD_HAS_AVX512_TU)
+
 #include "cyfold/core/Cpu.h"
 #include "cyfold/codec/FastCodec.h"
 #include "cyfold/codec/Rans32.h"
 #include "cyfold/codec/StructuredCodec.h"
 #include "cyfold/shared/GpuFrameDesc.h"
+#include "SimdTarget.h"
 
 #include <cstring>
 #include <immintrin.h>
@@ -15,19 +20,74 @@ inline uint16_t readLe16Avx512(const uint8_t* p) noexcept {
     return static_cast<uint16_t>(p[0]) | static_cast<uint16_t>(static_cast<uint16_t>(p[1]) << 8u);
 }
 
-inline uint32_t readLe32Avx512(const uint8_t* p) noexcept {
-    return static_cast<uint32_t>(p[0]) |
-           (static_cast<uint32_t>(p[1]) << 8u) |
-           (static_cast<uint32_t>(p[2]) << 16u) |
-           (static_cast<uint32_t>(p[3]) << 24u);
+// Renormalises the lanes of one 16-lane group that dropped below L. Returns false on lane word
+// underflow (corrupt stream).
+CYFOLD_TARGET_AVX512
+inline bool ransRenorm16Avx512(
+    __m512i& vS,
+    __m512i& vC,
+    const __m512i vE,
+    __mmask16 renorm,
+    const uint8_t* wordsBase,
+    uint32_t maxSafeCursor,
+    bool anySafe) noexcept {
+    if (_mm512_mask_cmpge_epu32_mask(renorm, vC, vE) != 0u) {
+        return false;
+    }
+    const __mmask16 safe = anySafe
+        ? static_cast<__mmask16>(_mm512_mask_cmple_epu32_mask(
+              renorm, vC, _mm512_set1_epi32(static_cast<int>(maxSafeCursor))))
+        : static_cast<__mmask16>(0u);
+    if (safe != 0u) {
+        const __m512i vW = _mm512_and_si512(
+            _mm512_mask_i32gather_epi32(_mm512_setzero_si512(), safe, vC, wordsBase, 2),
+            _mm512_set1_epi32(0xFFFF));
+        vS = _mm512_mask_or_epi32(vS, safe, _mm512_slli_epi32(vS, 16), vW);
+        vC = _mm512_mask_add_epi32(vC, safe, vC, _mm512_set1_epi32(1));
+    }
+    const uint32_t slow = static_cast<uint32_t>(renorm) & ~static_cast<uint32_t>(safe);
+    if (slow != 0u) {
+        alignas(64) uint32_t s[16];
+        alignas(64) uint32_t c[16];
+        _mm512_store_si512(s, vS);
+        _mm512_store_si512(c, vC);
+        for (uint32_t l = 0u; l < 16u; ++l) {
+            if (((slow >> l) & 1u) != 0u) {
+                s[l] = (s[l] << 16u) | readLe16Avx512(wordsBase + static_cast<size_t>(c[l]) * 2u);
+                ++c[l];
+            }
+        }
+        vS = _mm512_load_si512(s);
+        vC = _mm512_load_si512(c);
+    }
+    return true;
 }
 
-inline size_t alignUp4Avx512(size_t n) noexcept {
-    return (n + 3u) & ~size_t{3u};
+// One decode step (symbol + state update) for 16 lanes; returns the renormalisation mask.
+CYFOLD_TARGET_AVX512
+inline __mmask16 ransDecode16Avx512(__m512i& vS, uint8_t* dst, const uint32_t* slotInfo) noexcept {
+    const __m512i vMask12 = _mm512_set1_epi32(static_cast<int>(gpu::kRansProbScale - 1u));
+    const __m512i vSlot = _mm512_and_si512(vS, vMask12);
+    const __m512i vInfo = _mm512_i32gather_epi32(vSlot, slotInfo, 4);
+    const __m512i vFreq = _mm512_and_si512(_mm512_srli_epi32(vInfo, 8), vMask12);
+    const __m512i vCdf = _mm512_srli_epi32(vInfo, 20);
+    vS = _mm512_add_epi32(_mm512_mullo_epi32(vFreq, _mm512_srli_epi32(vS, 12)),
+                          _mm512_sub_epi32(vSlot, vCdf));
+    // Low byte of each 32-bit info word is the symbol. Gather the 16 bytes into the low 128 bits and
+    // store that xmm register. (Not vpmovdb-to-memory: MSVC 14.40 with /fsanitize=address emits a
+    // vzeroupper between computing the zmm source and the vpmovdb store, which zeroes 12 of the 16
+    // symbols. The xmm store below is immune to that and costs the same number of uops.)
+    const __m512i vLaneBytes = _mm512_shuffle_epi8(
+        vInfo, _mm512_set4_epi32(-1, -1, -1, 0x0C080400));         // 4 symbols in dword 0 of each lane
+    const __m512i vPacked = _mm512_permutexvar_epi32(
+        _mm512_setr_epi32(0, 4, 8, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), vLaneBytes);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), _mm512_castsi512_si128(vPacked));
+    return _mm512_cmplt_epu32_mask(vS, _mm512_set1_epi32(static_cast<int>(gpu::kRansStateLowerBound)));
 }
 
 } // namespace
 
+CYFOLD_TARGET_AVX512
 void bulkCopyBytesAvx512(void* dst, const void* src, size_t bytes) noexcept {
     if (bytes == 0u || dst == src) {
         return;
@@ -49,6 +109,7 @@ void bulkCopyBytesAvx512(void* dst, const void* src, size_t bytes) noexcept {
     }
 }
 
+CYFOLD_TARGET_AVX512
 void matchCopyBytesAvx512(uint8_t* dst, size_t offset, size_t length) noexcept {
     if (length == 0u) {
         return;
@@ -95,112 +156,15 @@ void matchCopyBytesAvx512(uint8_t* dst, size_t offset, size_t length) noexcept {
 Status decodeFastBlockAvx512(
     std::span<const uint8_t> payload,
     std::span<uint8_t> output) {
-    if (payload.size() < sizeof(gpu::FastBlockHeader)) {
-        return Status::error(ErrorCode::TruncatedInput, "Fast block shorter than header");
-    }
-
-    const uint8_t* const base = payload.data();
-    const uint32_t tokenCount = readLe32Avx512(base + 0u);
-    const uint32_t literalCount = readLe32Avx512(base + 4u);
-    const uint32_t matchCount = readLe32Avx512(base + 8u);
-    const uint32_t extraLenBytes = readLe32Avx512(base + 12u);
-
-    const uint64_t offsetBytes = alignUp4Avx512(static_cast<uint64_t>(matchCount) * 2ULL);
-    const uint64_t totalNeeded = static_cast<uint64_t>(sizeof(gpu::FastBlockHeader)) +
-                                 offsetBytes +
-                                 static_cast<uint64_t>(tokenCount) +
-                                 static_cast<uint64_t>(extraLenBytes) +
-                                 static_cast<uint64_t>(literalCount);
-    if (totalNeeded > payload.size()) {
-        return Status::error(ErrorCode::TruncatedInput, "Fast block sub-streams exceed payload size");
-    }
-
-    const uint8_t* const offsetsPtr = base + sizeof(gpu::FastBlockHeader);
-    const uint8_t* const tokensPtr = offsetsPtr + offsetBytes;
-    const uint8_t* const extraPtr = tokensPtr + tokenCount;
-    const uint8_t* const litPtr = extraPtr + extraLenBytes;
-
-    uint8_t* const out = output.data();
-    const size_t outCap = output.size();
-
-    size_t outPos = 0u;
-    size_t litCursor = 0u;
-    size_t matchCursor = 0u;
-    size_t extraCursor = 0u;
-
-    auto readExtra = [&](uint32_t& acc) -> bool {
-        for (;;) {
-            if (extraCursor >= extraLenBytes) {
-                return false;
-            }
-            const uint8_t b = extraPtr[extraCursor++];
-            acc += b;
-            if (acc > outCap) {
-                return false;
-            }
-            if (b < 255u) {
-                return true;
-            }
-        }
-    };
-
-    for (uint32_t t = 0u; t < tokenCount; ++t) {
-        const uint8_t token = tokensPtr[t];
-        uint32_t litLen = static_cast<uint32_t>(token >> 4u);
-        const uint32_t matchCode = static_cast<uint32_t>(token & 0x0Fu);
-
-        if (litLen == 15u) {
-            if (!readExtra(litLen)) {
-                return Status::error(ErrorCode::CorruptedStream, "Fast block truncated/overflow literal extraLen");
-            }
-        }
-        if (litLen > literalCount - litCursor || litLen > outCap - outPos) {
-            return Status::error(ErrorCode::CorruptedStream, "Fast block literal run out of bounds");
-        }
-        if (litLen > 0u) {
-            bulkCopyBytesAvx512(out + outPos, litPtr + litCursor, litLen);
-            litCursor += litLen;
-            outPos += litLen;
-        }
-
-        if (matchCode == 0u) {
-            continue;
-        }
-
-        uint32_t matchLen = matchCode + 3u;
-        if (matchCode == 15u) {
-            if (!readExtra(matchLen)) {
-                return Status::error(ErrorCode::CorruptedStream, "Fast block truncated/overflow match extraLen");
-            }
-        }
-        if (matchCursor >= matchCount) {
-            return Status::error(ErrorCode::CorruptedStream, "Fast block match count underflow");
-        }
-        const uint32_t offset = readLe16Avx512(offsetsPtr + matchCursor * 2u);
-        ++matchCursor;
-
-        if (offset == 0u || offset > outPos) {
-            return Status::error(ErrorCode::InvalidLzOffset, "Fast block invalid LZ match offset");
-        }
-        if (matchLen > outCap - outPos) {
-            return Status::error(ErrorCode::CorruptedStream, "Fast block match exceeds output bounds");
-        }
-        matchCopyBytesAvx512(out + outPos, offset, matchLen);
-        outPos += matchLen;
-    }
-
-    if (outPos != outCap || litCursor != literalCount || matchCursor != matchCount ||
-        extraCursor != extraLenBytes) {
-        return Status::error(ErrorCode::OutputSizeMismatch, "Fast block decoded size/stream count mismatch");
-    }
-
-    return Status::ok();
+    // LZ reconstruction is ISA-independent: share the single optimised implementation.
+    return decodeFastBlockScalar(payload, output);
 }
 
+CYFOLD_TARGET_AVX512
 Status decodeRans32Avx512(
     std::span<const uint8_t> encoded,
     std::span<uint8_t> output) {
-    Rans32ParsedHeader parsed{};
+    Rans32ParsedHeader parsed;
     Status st = parseRans32HeaderAndTable(encoded, output.size(), parsed);
     if (!st.isOk()) {
         return st;
@@ -211,7 +175,7 @@ Status decodeRans32Avx512(
         return Status::ok();
     }
     if ((parsed.flags & gpu::kRansFlagRaw) != 0u) {
-        bulkCopyBytesAvx512(output.data(), parsed.wordsBase, n);
+        std::memcpy(output.data(), parsed.wordsBase, n);
         return Status::ok();
     }
     if ((parsed.flags & gpu::kRansFlagSingleSymbol) != 0u) {
@@ -219,91 +183,71 @@ Status decodeRans32Avx512(
         return Status::ok();
     }
 
-    alignas(64) uint32_t states[32];
-    uint32_t cursors[32];
-    uint32_t ends[32];
-    for (uint32_t l = 0u; l < 32u; ++l) {
-        states[l] = parsed.initialStates[l];
-        cursors[l] = parsed.laneWordOffsets[l];
-        ends[l] = parsed.laneWordOffsets[l] + parsed.laneWordCounts[l];
-    }
-
     uint8_t* const out = output.data();
     const uint8_t* const wordsBase = parsed.wordsBase;
-    const void* const slotInfo = parsed.slotInfo;
+    const uint32_t* const slotInfo = parsed.slotInfo;
 
-    const __m512i vMask12 = _mm512_set1_epi32(static_cast<int>(gpu::kRansProbScale - 1u));
-    const __m512i vMask8 = _mm512_set1_epi32(0xFF);
-    const __m512i vLowerBound = _mm512_set1_epi32(static_cast<int>(gpu::kRansStateLowerBound));
+    // A 32-bit gather at word index c reads bytes [2c, 2c + 4): only lanes whose cursor is
+    // <= maxSafeCursor may use it; the (rare) others are refilled with an exact 16-bit scalar read.
+    const size_t bytesAvail = static_cast<size_t>(encoded.data() + encoded.size() - wordsBase);
+    const uint32_t maxSafeCursor =
+        bytesAvail >= 4u ? static_cast<uint32_t>((bytesAvail - 4u) / 2u) : 0u;
+    const bool anySafe = bytesAvail >= 4u;
+
+    // State, cursor and end vectors live in registers for the whole stream (lanes 0-15 / 16-31).
+    __m512i vS0 = _mm512_loadu_si512(parsed.initialStates);
+    __m512i vS1 = _mm512_loadu_si512(parsed.initialStates + 16);
+    __m512i vC0 = _mm512_loadu_si512(parsed.laneWordOffsets);
+    __m512i vC1 = _mm512_loadu_si512(parsed.laneWordOffsets + 16);
+    const __m512i vE0 = _mm512_add_epi32(vC0, _mm512_loadu_si512(parsed.laneWordCounts));
+    const __m512i vE1 = _mm512_add_epi32(vC1, _mm512_loadu_si512(parsed.laneWordCounts + 16));
+
 
     const size_t fullRounds = n / 32u;
-    const size_t rem = n & 31u;
-
     for (size_t r = 0u; r < fullRounds; ++r) {
         uint8_t* const dst = out + r * 32u;
-        for (uint32_t g = 0u; g < 32u; g += 16u) {
-            __m512i vState = _mm512_load_si512(reinterpret_cast<const void*>(states + g));
-            const __m512i vSlot = _mm512_and_si512(vState, vMask12);
-            const __m512i vInfo = _mm512_i32gather_epi32(vSlot, slotInfo, 4);
-
-            const __m512i vSym = _mm512_and_si512(vInfo, vMask8);
-            const __m512i vFreq = _mm512_and_si512(_mm512_srli_epi32(vInfo, 8), vMask12);
-            const __m512i vCdf = _mm512_srli_epi32(vInfo, 20);
-
-            const __m512i vHigh = _mm512_srli_epi32(vState, 12);
-            const __m512i vProd = _mm512_mullo_epi32(vFreq, vHigh);
-            const __m512i vRem = _mm512_sub_epi32(vSlot, vCdf);
-            vState = _mm512_add_epi32(vProd, vRem);
-
-            // Narrow 16 x uint32 -> 16 x uint8 in one AVX-512 instruction!
-            const __m128i vSymBytes = _mm512_cvtepi32_epi8(vSym);
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + g), vSymBytes);
-
-            _mm512_store_si512(reinterpret_cast<void*>(states + g), vState);
-
-            // Native unsigned compare mask in AVX-512
-            uint32_t renormMask = static_cast<uint32_t>(_mm512_cmplt_epu32_mask(vState, vLowerBound));
-            while (renormMask != 0u) {
-                unsigned long bitIdx = 0u;
-#if defined(_MSC_VER)
-                _BitScanForward(&bitIdx, renormMask);
-#else
-                bitIdx = static_cast<unsigned long>(__builtin_ctz(renormMask));
-#endif
-                renormMask &= renormMask - 1u;
-                const uint32_t l = g + static_cast<uint32_t>(bitIdx);
-                if (cursors[l] >= ends[l]) {
-                    return Status::error(ErrorCode::CorruptedStream, "Rans32 AVX-512 lane word underflow");
-                }
-                const uint32_t w = readLe16Avx512(wordsBase + static_cast<size_t>(cursors[l]) * 2u);
-                ++cursors[l];
-                states[l] = (states[l] << 16u) | w;
-            }
+        // Both 16-lane groups are independent: issue both gathers before either renormalisation.
+        const __mmask16 r0 = ransDecode16Avx512(vS0, dst, slotInfo);
+        const __mmask16 r1 = ransDecode16Avx512(vS1, dst + 16u, slotInfo);
+        bool ok = true;
+        if (r0 != 0u) {
+            ok = ransRenorm16Avx512(vS0, vC0, vE0, r0, wordsBase, maxSafeCursor, anySafe);
+        }
+        if (r1 != 0u) {
+            ok = ransRenorm16Avx512(vS1, vC1, vE1, r1, wordsBase, maxSafeCursor, anySafe) && ok;
+        }
+        if (!ok) {
+            return Status::error(ErrorCode::CorruptedStream, "Rans32 AVX-512 lane word underflow");
         }
     }
 
-    if (rem > 0u) {
-        uint8_t* const dst = out + fullRounds * 32u;
-        for (size_t l = 0u; l < rem; ++l) {
-            uint32_t s = states[l];
-            const uint32_t slot = s & (gpu::kRansProbScale - 1u);
-            const uint32_t info = parsed.slotInfo[slot];
-            const uint32_t sym = info & 0xFFu;
-            const uint32_t freq = (info >> 8u) & 0xFFFu;
-            const uint32_t cdf = info >> 20u;
+    // Tail (< 32 symbols) and final-state verification: scalar on spilled lane state.
+    alignas(64) uint32_t states[32];
+    alignas(64) uint32_t cursors[32];
+    alignas(64) uint32_t ends[32];
+    _mm512_store_si512(states, vS0);
+    _mm512_store_si512(states + 16, vS1);
+    _mm512_store_si512(cursors, vC0);
+    _mm512_store_si512(cursors + 16, vC1);
+    _mm512_store_si512(ends, vE0);
+    _mm512_store_si512(ends + 16, vE1);
 
-            dst[l] = static_cast<uint8_t>(sym);
-            s = freq * (s >> gpu::kRansProbBits) + (slot - cdf);
-            if (s < gpu::kRansStateLowerBound) {
-                if (cursors[l] >= ends[l]) {
-                    return Status::error(ErrorCode::CorruptedStream, "Rans32 AVX-512 tail word underflow");
-                }
-                const uint32_t w = readLe16Avx512(wordsBase + static_cast<size_t>(cursors[l]) * 2u);
-                ++cursors[l];
-                s = (s << 16u) | w;
+    const size_t rem = n & 31u;
+    uint8_t* const tailDst = out + fullRounds * 32u;
+    for (size_t l = 0u; l < rem; ++l) {
+        uint32_t s = states[l];
+        const uint32_t slot = s & (gpu::kRansProbScale - 1u);
+        const uint32_t info = slotInfo[slot];
+        tailDst[l] = static_cast<uint8_t>(info & 0xFFu);
+        s = ((info >> 8u) & 0xFFFu) * (s >> gpu::kRansProbBits) + (slot - (info >> 20u));
+        if (s < gpu::kRansStateLowerBound) {
+            if (cursors[l] >= ends[l]) {
+                return Status::error(ErrorCode::CorruptedStream, "Rans32 AVX-512 tail word underflow");
             }
-            states[l] = s;
+            s = (s << 16u) | readLe16Avx512(wordsBase + static_cast<size_t>(cursors[l]) * 2u);
+            ++cursors[l];
         }
+        states[l] = s;
     }
 
     for (uint32_t l = 0u; l < 32u; ++l) {
@@ -315,6 +259,7 @@ Status decodeRans32Avx512(
     return Status::ok();
 }
 
+CYFOLD_TARGET_AVX512
 void byteShuffleAvx512(const uint8_t* src, uint8_t* dst, size_t size, uint32_t stride) noexcept {
     const size_t count = size / stride;
     const size_t aligned = count * stride;
@@ -356,8 +301,11 @@ void byteShuffleAvx512(const uint8_t* src, uint8_t* dst, size_t size, uint32_t s
     byteShuffleAvx2(src, dst, size, stride);
 }
 
+CYFOLD_TARGET_AVX512
 void byteUnshuffleAvx512(const uint8_t* src, uint8_t* dst, size_t size, uint32_t stride) noexcept {
     byteUnshuffleAvx2(src, dst, size, stride);
 }
 
 } // namespace cyfold
+
+#endif // CYFOLD_HAS_AVX512_TU

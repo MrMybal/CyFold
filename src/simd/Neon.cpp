@@ -1,3 +1,7 @@
+#include "cyfold/core/SimdConfig.h"
+
+#if defined(CYFOLD_HAS_NEON_TU)
+
 #include "cyfold/core/Cpu.h"
 #include "cyfold/codec/FastCodec.h"
 #include "cyfold/codec/Rans32.h"
@@ -13,17 +17,6 @@ namespace {
 
 inline uint16_t readLe16Neon(const uint8_t* p) noexcept {
     return static_cast<uint16_t>(p[0]) | static_cast<uint16_t>(static_cast<uint16_t>(p[1]) << 8u);
-}
-
-inline uint32_t readLe32Neon(const uint8_t* p) noexcept {
-    return static_cast<uint32_t>(p[0]) |
-           (static_cast<uint32_t>(p[1]) << 8u) |
-           (static_cast<uint32_t>(p[2]) << 16u) |
-           (static_cast<uint32_t>(p[3]) << 24u);
-}
-
-inline size_t alignUp4Neon(size_t n) noexcept {
-    return (n + 3u) & ~size_t{3u};
 }
 
 } // namespace
@@ -86,112 +79,14 @@ void matchCopyBytesNeon(uint8_t* dst, size_t offset, size_t length) noexcept {
 Status decodeFastBlockNeon(
     std::span<const uint8_t> payload,
     std::span<uint8_t> output) {
-    if (payload.size() < sizeof(gpu::FastBlockHeader)) {
-        return Status::error(ErrorCode::TruncatedInput, "Fast block shorter than header");
-    }
-
-    const uint8_t* const base = payload.data();
-    const uint32_t tokenCount = readLe32Neon(base + 0u);
-    const uint32_t literalCount = readLe32Neon(base + 4u);
-    const uint32_t matchCount = readLe32Neon(base + 8u);
-    const uint32_t extraLenBytes = readLe32Neon(base + 12u);
-
-    const uint64_t offsetBytes = alignUp4Neon(static_cast<uint64_t>(matchCount) * 2ULL);
-    const uint64_t totalNeeded = static_cast<uint64_t>(sizeof(gpu::FastBlockHeader)) +
-                                 offsetBytes +
-                                 static_cast<uint64_t>(tokenCount) +
-                                 static_cast<uint64_t>(extraLenBytes) +
-                                 static_cast<uint64_t>(literalCount);
-    if (totalNeeded > payload.size()) {
-        return Status::error(ErrorCode::TruncatedInput, "Fast block sub-streams exceed payload size");
-    }
-
-    const uint8_t* const offsetsPtr = base + sizeof(gpu::FastBlockHeader);
-    const uint8_t* const tokensPtr = offsetsPtr + offsetBytes;
-    const uint8_t* const extraPtr = tokensPtr + tokenCount;
-    const uint8_t* const litPtr = extraPtr + extraLenBytes;
-
-    uint8_t* const out = output.data();
-    const size_t outCap = output.size();
-
-    size_t outPos = 0u;
-    size_t litCursor = 0u;
-    size_t matchCursor = 0u;
-    size_t extraCursor = 0u;
-
-    auto readExtra = [&](uint32_t& acc) -> bool {
-        for (;;) {
-            if (extraCursor >= extraLenBytes) {
-                return false;
-            }
-            const uint8_t b = extraPtr[extraCursor++];
-            acc += b;
-            if (acc > outCap) {
-                return false;
-            }
-            if (b < 255u) {
-                return true;
-            }
-        }
-    };
-
-    for (uint32_t t = 0u; t < tokenCount; ++t) {
-        const uint8_t token = tokensPtr[t];
-        uint32_t litLen = static_cast<uint32_t>(token >> 4u);
-        const uint32_t matchCode = static_cast<uint32_t>(token & 0x0Fu);
-
-        if (litLen == 15u) {
-            if (!readExtra(litLen)) {
-                return Status::error(ErrorCode::CorruptedStream, "Fast block truncated/overflow literal extraLen");
-            }
-        }
-        if (litLen > literalCount - litCursor || litLen > outCap - outPos) {
-            return Status::error(ErrorCode::CorruptedStream, "Fast block literal run out of bounds");
-        }
-        if (litLen > 0u) {
-            bulkCopyBytesNeon(out + outPos, litPtr + litCursor, litLen);
-            litCursor += litLen;
-            outPos += litLen;
-        }
-
-        if (matchCode == 0u) {
-            continue;
-        }
-
-        uint32_t matchLen = matchCode + 3u;
-        if (matchCode == 15u) {
-            if (!readExtra(matchLen)) {
-                return Status::error(ErrorCode::CorruptedStream, "Fast block truncated/overflow match extraLen");
-            }
-        }
-        if (matchCursor >= matchCount) {
-            return Status::error(ErrorCode::CorruptedStream, "Fast block match count underflow");
-        }
-        const uint32_t offset = readLe16Neon(offsetsPtr + matchCursor * 2u);
-        ++matchCursor;
-
-        if (offset == 0u || offset > outPos) {
-            return Status::error(ErrorCode::InvalidLzOffset, "Fast block invalid LZ match offset");
-        }
-        if (matchLen > outCap - outPos) {
-            return Status::error(ErrorCode::CorruptedStream, "Fast block match exceeds output bounds");
-        }
-        matchCopyBytesNeon(out + outPos, offset, matchLen);
-        outPos += matchLen;
-    }
-
-    if (outPos != outCap || litCursor != literalCount || matchCursor != matchCount ||
-        extraCursor != extraLenBytes) {
-        return Status::error(ErrorCode::OutputSizeMismatch, "Fast block decoded size/stream count mismatch");
-    }
-
-    return Status::ok();
+    // LZ reconstruction is ISA-independent: share the single optimised implementation.
+    return decodeFastBlockScalar(payload, output);
 }
 
 Status decodeRans32Neon(
     std::span<const uint8_t> encoded,
     std::span<uint8_t> output) {
-    Rans32ParsedHeader parsed{};
+    Rans32ParsedHeader parsed;
     Status st = parseRans32HeaderAndTable(encoded, output.size(), parsed);
     if (!st.isOk()) {
         return st;
@@ -403,3 +298,5 @@ void byteUnshuffleNeon(const uint8_t* src, uint8_t* dst, size_t size, uint32_t s
 }
 
 } // namespace cyfold
+
+#endif // CYFOLD_HAS_NEON_TU

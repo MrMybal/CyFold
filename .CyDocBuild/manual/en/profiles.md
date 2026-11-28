@@ -5,7 +5,7 @@ description: Match a profile, block size and threading policy to your data.
 section: Guides
 parent: overview
 order: 20
-revision: 1
+revision: 2
 previous: quickstart
 next: cpp-api
 ---
@@ -18,8 +18,11 @@ next: cpp-api
 | `Balanced` | General asset data and metadata | LZ77 with repeat offsets and 32-way interleaved rANS |
 | `Structured` | Numerical arrays, SoA attributes, indices | Reversible filters followed by an inner codec |
 | `Texture` | Existing BC1/BC4/BC5/BC7/ASTC blocks | Stream splitting followed by an inner codec |
+| `Auto` | Mixed or unknown data | Per-block choice among raw, Fast, Balanced and Structured |
 
-Start with `Balanced` for general data. Compare real workloads before choosing a profile or level. Incompressible blocks fall back to `StoredRaw`; frame headers and directory entries still add overhead to the complete file.
+Start with `Balanced` for general data, or `Auto` when a file mixes text, numerical arrays and incompressible data. Auto keeps the fast-to-decode candidate unless a rANS-based one is at least `autoSlowerModeMinGainPercent` (default 3) smaller. Compare real workloads before choosing a profile or level.
+
+For runtime packages, set `minSavingsPercent` (for example 5): a block that saves less is stored raw and is copied at memory speed instead of being decoded. Incompressible blocks fall back to `StoredRaw`; frame headers and directory entries still add overhead to the complete file.
 
 ## Levels and blocks {#levels}
 
