@@ -5,7 +5,7 @@ description: Preserve compressed texture blocks or deliberately trade fidelity f
 section: Guides
 parent: profiles
 order: 25
-revision: 2
+revision: 3
 ---
 
 ## Lossless texture storage {#lossless}
@@ -30,6 +30,8 @@ A positive `rdoLambda` enables rate-distortion preconditioning before storing te
 The implementation considers local block reuse and format-dependent endpoint reuse. It retains a changed candidate only if the compressed block is smaller than its lossless candidate. This size condition does not establish acceptable image quality for your assets.
 
 RDO only changes blocks that the built-in decoders reconstruct exactly: BC1 (including alpha in 3-colour mode), BC4, BC5 and BC7 mode 6. Other BC7 modes and ASTC textures are stored losslessly even with a positive `rdoLambda`. `evaluateTextureQuality` reports differing blocks it cannot measure in `unmeasuredBlocks`.
+
+On shipped game textures, lossless storage gains only a few percent over the Balanced profile; most of the size reduction comes from RDO. For example, Crysis BC1 data went from 2.06× to 2.56× at 45 dB with `rdoLambda = 0.5`.
 
 Checksums cover the selected post-RDO bytes. CPU and GPU decoders reconstruct those same bytes, which may differ from the source texture blocks. Retain the original assets and evaluate the decoded image at the intended sampling conditions before adopting RDO settings.
 

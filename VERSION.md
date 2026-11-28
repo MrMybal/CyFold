@@ -13,6 +13,9 @@ Changes since 0.1.0, not yet assigned a version number. Frames written with `Pro
 - Fixed: quadratic Balanced optimal parser on long runs, explicit BitPackRle failing on 64 KiB blocks, invalid profiles accepted by `compress`, CLI crashes on bad numeric options and unchecked write errors, AVX-512 detection without AVX2, cross-platform encoder determinism (integer cost models, `-ffp-contract=off`).
 - SIMD translation units no longer use `/arch:AVX512` / `-mavx512f`; intrinsic functions are targeted individually.
 - Texture RDO accounts for alpha (BC1 3-colour mode, BC7 mode 6) and only modifies exactly decodable blocks (BC1, BC4, BC5, BC7 mode 6); ASTC and other BC7 modes are stored losslessly.
+- Branch-free scalar rANS renormalisation (Balanced about 1.6× faster on ARM); CPU suites verified on a Meta Quest 3 with `scripts/build_android.py --run-on-device`.
+- CI workflow (Linux GCC/Clang with ASan/UBSan, Windows MSVC, Android cross-compile); Linux GCC 13 suites verified with sanitizers.
+- `VulkanRunner` reuses its device and staging buffers across frames.
 
 ## 0.1.0 (2026-11-28)
 - Initial standalone C++20 + Slang GPU-native compression library.

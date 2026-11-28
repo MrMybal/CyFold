@@ -5,7 +5,7 @@ description: Diagnose build discovery, decode failures and GPU setup.
 section: Guides
 parent: quickstart
 order: 70
-revision: 2
+revision: 3
 previous: format
 next: licensing
 ---
@@ -28,7 +28,7 @@ Read `result.status().toString()` when a call fails. Successful inspection estab
 
 If CMake cannot find CyFold, install the library and pass the installation prefix in `CMAKE_PREFIX_PATH`. If the CyKive target is absent, make CyKive discoverable while configuring CyFold and rebuild/install the bridge. The standalone Core target remains available without it.
 
-If `cmake` is not on PATH on Windows, use the CMake executable provided by Visual Studio or `python scripts/build.py`. Unix builds need Ninja for the supplied preset. Android cross-compilation uses `python scripts/build_android.py --ndk <ndk-root>`; device runtime compatibility needs separate target testing.
+If `cmake` is not on PATH on Windows, use the CMake executable provided by Visual Studio or `python scripts/build.py`. Unix builds need Ninja for the supplied preset. Android cross-compilation uses `python scripts/build_android.py --ndk <ndk-root>`. Add `--run-on-device` to build the CPU tests, push them to the device connected through adb and run them there.
 
 ## GPU setup {#gpu-errors}
 

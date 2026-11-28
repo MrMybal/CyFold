@@ -11,7 +11,8 @@
 | Security & Fuzz | `cyfold_security_fuzz_regression` | Exhaustive byte-by-byte truncation on all 4 profiles, crafted invalid `Rans32` tables (`sum != 4096`), invalid LZ offsets, OOM bombs, 4500+ bit-flip & random fuzz cases (also validated under ASan) |
 | Runtime hardening | `cyfold_runtime_regression` | Wild-copy LZ on every match-offset class and SIMD backend, strict directory rules, streaming API (`frameDirectoryBytes` / `inspectFrameDirectory` / `decodeBlock`), parallel decode, persistent job system (reuse, exception propagation, nesting), optimal-parser time bound on long runs, Structured BitPackRle on 64 KiB blocks, `Profile::Auto`, `minSavingsPercent`, alpha-aware BC1 RDO, ASTC / non-mode-6 BC7 untouched by RDO |
 | CyKive Bridge | `cyfold_cykive_bridge_regression` | Live `cykive::ICompressionCodec` round-trip, `ReadLimits` bomb rejection, size mismatch handling |
-| Android ARM64 NEON | `scripts/build_android.py` | Real Clang 14.0.6 NDK cross-compile (`arm64-v8a`) of `CyFold::Core` + `src/simd/Neon.cpp` with `-Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion` (0 warnings) |
+| Android ARM64 NEON | `scripts/build_android.py --run-on-device` | NDK cross-compile (`arm64-v8a`, 0 warnings with `-Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion`), then all CPU suites pushed and run over adb on a Meta Quest 3 (Android 14): 6/6 pass, including the direct NEON rANS kernel check |
+| Linux GCC | `.github/workflows/ci.yml` | GCC 13 (Ubuntu 24.04): Release and Debug + ASan + UBSan (`halt_on_error`) + LeakSanitizer, 6/6 suites; the external fuzz harness (26,680 frames with mutations) is clean under ASan/UBSan |
 
 ## Real-data CPU measurements (single core decode, 64 KB blocks)
 Ryzen 9 7900X (AVX-512, 24 threads), MSVC 19.40 Release, checksums verified. 16 MiB slices of real files: a 32 MB Windows DLL (code), C headers + JSON (text), a 2560x1440 RGBA16F render target captured from a shipped game, plus noisy float32 positions and a locally coherent uint32 index buffer.
@@ -37,4 +38,31 @@ Measured on Windows x64 (Ryzen 9 7900X, AVX-512 active, 24 hardware threads) + N
 | Float32 SoA / `Structured` | 4.75× | 69 MB/s | 391 MB/s | 0.94 GB/s | 11.8 GB/s | 1.43 GB/s | — |
 | BC7 Texture / `Texture` | 5.45× | 140 MB/s | 824 MB/s | 2.10 GB/s | 20.9 GB/s | 2.77 GB/s | 3.23 GB/s |
 
-CPU decode NT uses `decompressToBuffer(..., DecodeLimits::streaming(), pool)` with a reused `DefaultJobSystem` and verifies the output. The GPU path decodes LZ on one lane per workgroup, so its throughput depends on having many blocks in flight; on real (less repetitive) data it is below the multi-threaded CPU path. 64 MiB Texture is slower than in 0.1.0 (4.86 → 3.23 GB/s): scratch-using dispatches are now split by the 128 MiB scratch budget and serialised with barriers.
+CPU decode NT uses `decompressToBuffer(..., DecodeLimits::streaming(), pool)` with a reused `DefaultJobSystem` and verifies the output. The GPU path decodes LZ on one lane per workgroup, so its throughput depends on having many blocks in flight; on real (less repetitive) data it is below the multi-threaded CPU path. GPU timings of scratch-heavy shaders (Balanced, Structured, Texture) vary by 2–3× between runs on a desktop RTX 3090 because the driver drops to low power states (memory clock down to ~810 MHz) between short submissions; the suite keeps the GPU busy ~0.5 s and reports the best of 7 runs, but numbers on a non-idle machine remain indicative. Splitting into several dispatches had no measurable effect.
+
+## Real game textures (CPU, 24 threads for encode / NT decode)
+BC blocks extracted from shipped game data (DDS headers stripped): 32 MiB of Crysis diffuse BC1 (40 files), 32 MiB of Crysis BC5 normal maps (64 files), 5 MiB of SteamVR BC7. PSNR is measured with the built-in exact BC decoders.
+
+| Corpus | Config | Ratio | Decode 1T | Decode NT | PSNR |
+| --- | --- | ---: | ---: | ---: | ---: |
+| BC1 | Balanced L5 | 1.96× | 0.67 GB/s | 11.1 GB/s | lossless |
+| BC1 | Texture L5, lossless | 2.06× | 0.74 GB/s | 9.9 GB/s | lossless |
+| BC1 | Texture L5, RDO 0.5 | 2.56× | 0.78 GB/s | 11.9 GB/s | 45.0 dB |
+| BC1 | Texture L5, RDO 1.5 | 3.27× | 0.92 GB/s | 11.0 GB/s | 39.6 dB |
+| BC5 | Texture L5, lossless | 1.28× | 0.68 GB/s | 9.4 GB/s | lossless |
+| BC5 | Texture L5, RDO 0.5 | 1.67× | 0.69 GB/s | 9.0 GB/s | 45.0 dB |
+| BC7 | Texture L5, lossless | 1.48× | 1.23 GB/s | 12.8 GB/s | lossless |
+| BC7 | Texture L5, RDO 1.5 | 1.95× | 0.72 GB/s | 10.0 GB/s | 38.5 dB |
+
+On real data, lossless stream splitting gains at most ~5 % over Balanced; the size reduction for textures comes from RDO. The synthetic BC7 corpus above (5.45×) is not representative.
+
+## Meta Quest 3 (Snapdragon XR2 Gen 2, NEON, 6 threads)
+| Corpus | Profile | Ratio | Decode 1 core | Decode 6 threads |
+| --- | --- | ---: | ---: | ---: |
+| Code (DLL, 8 MiB) | Fast L5 | 2.38× | 1.00 GB/s | 3.7 GB/s |
+| Code (DLL, 8 MiB) | Balanced L5 | 3.30× | 0.44 GB/s | 1.7 GB/s |
+| Text | Fast L5 | 4.14× | 1.35 GB/s | 4.2 GB/s |
+| Text | Balanced L5 | 5.70× | 0.76 GB/s | 2.1 GB/s |
+| Index u32 | Auto L5 | 4.39× | 0.54 GB/s | 2.0 GB/s |
+
+The branch-free rANS renormalisation doubled Balanced decoding on this device (rANS 0.18 → 0.38 GB/s on code). Without gathers, the NEON rANS kernel is slower than the branch-free scalar one, so the NEON backend uses the scalar kernel for rANS.

@@ -13,6 +13,9 @@ Changements depuis 0.1.0, sans numéro de version attribué. Les trames écrites
 - Corrigé : analyseur optimal Balanced quadratique sur les longues répétitions, échec de BitPackRle explicite sur des blocs de 64 Kio, profils invalides acceptés par `compress`, plantages du CLI sur des options numériques invalides et erreurs d’écriture non détectées, détection AVX-512 sans AVX2, déterminisme de l’encodeur entre plateformes (modèles de coût entiers, `-ffp-contract=off`).
 - Les unités de compilation SIMD n’utilisent plus `/arch:AVX512` / `-mavx512f` ; les fonctions à intrinsèques sont ciblées individuellement.
 - Le RDO des textures tient compte de l’alpha (mode 3 couleurs BC1, BC7 mode 6) et ne modifie que les blocs décodables exactement (BC1, BC4, BC5, BC7 mode 6) ; ASTC et les autres modes BC7 sont stockés sans perte.
+- Renormalisation rANS scalaire sans branche (Balanced environ 1,6 fois plus rapide sur ARM) ; suites CPU vérifiées sur un Meta Quest 3 avec `scripts/build_android.py --run-on-device`.
+- Workflow de CI (Linux GCC/Clang avec ASan/UBSan, Windows MSVC, compilation croisée Android) ; suites Linux GCC 13 vérifiées avec les sanitizers.
+- `VulkanRunner` réutilise ses tampons de périphérique et de transfert d’une trame à l’autre.
 
 ## 0.1.0 (2026-11-28)
 

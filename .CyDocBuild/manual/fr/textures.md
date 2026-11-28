@@ -5,7 +5,7 @@ description: Préserver les blocs de texture ou échanger volontairement de la f
 section: Guides
 parent: profiles
 order: 25
-sourceRevision: 2
+sourceRevision: 3
 ---
 
 ## Stockage des textures sans perte {#lossless}
@@ -30,6 +30,8 @@ Une valeur positive de `rdoLambda` active un préconditionnement débit-distorsi
 L’implémentation envisage la réutilisation de blocs voisins et, selon le format, de leurs extrémités. Elle conserve un candidat modifié uniquement si son bloc compressé est plus petit que le candidat sans perte. Cette condition de taille ne garantit pas une qualité d’image adaptée à vos ressources.
 
 Le RDO ne modifie que les blocs que les décodeurs intégrés reconstruisent exactement : BC1 (alpha du mode 3 couleurs compris), BC4, BC5 et BC7 mode 6. Les autres modes BC7 et les textures ASTC sont stockés sans perte, même avec un `rdoLambda` positif. `evaluateTextureQuality` indique dans `unmeasuredBlocks` les blocs différents qu’il ne peut pas mesurer.
+
+Sur des textures de jeux publiés, le stockage sans perte ne gagne que quelques pour cent sur le profil Balanced ; l’essentiel de la réduction vient du RDO. Par exemple, des données BC1 de Crysis passent de 2,06× à 2,56× pour 45 dB avec `rdoLambda = 0.5`.
 
 Les sommes de contrôle couvrent les octets retenus après RDO. Les décodeurs CPU et GPU reconstruisent ces mêmes octets, qui peuvent différer des blocs d’origine. Conservez les ressources originales et évaluez l’image décodée dans ses conditions d’échantillonnage prévues avant d’adopter un réglage RDO.
 

@@ -5,7 +5,7 @@ description: Diagnostiquer les paquets introuvables, les erreurs de décodage et
 section: Guides
 parent: quickstart
 order: 70
-sourceRevision: 2
+sourceRevision: 3
 previous: format
 next: licensing
 ---
@@ -28,7 +28,7 @@ Lisez `result.status().toString()` lorsqu’un appel échoue. Une inspection ré
 
 Si CMake ne trouve pas CyFold, installez la bibliothèque et transmettez son préfixe dans `CMAKE_PREFIX_PATH`. Si la cible CyKive manque, rendez CyKive visible pendant la configuration de CyFold, puis recompilez et installez le pont. La cible autonome Core reste disponible sans lui.
 
-Si `cmake` est absent du PATH sous Windows, utilisez l’exécutable fourni par Visual Studio ou `python scripts/build.py`. Le préréglage Unix nécessite Ninja. La compilation croisée Android utilise `python scripts/build_android.py --ndk <ndk-root>` ; la compatibilité à l’exécution nécessite des essais distincts sur l’appareil cible.
+Si `cmake` est absent du PATH sous Windows, utilisez l’exécutable fourni par Visual Studio ou `python scripts/build.py`. Le préréglage Unix nécessite Ninja. La compilation croisée Android utilise `python scripts/build_android.py --ndk <ndk-root>`. Ajoutez `--run-on-device` pour compiler les tests CPU, les transférer sur l’appareil connecté par adb et les y exécuter.
 
 ## Configuration GPU {#gpu-errors}
 
