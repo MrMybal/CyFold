@@ -82,6 +82,18 @@ std::vector<uint8_t> makePeriodic(size_t size) {
     return out;
 }
 
+// Fixed-size records, each a copy of the previous one with one byte changed: every match copies
+// the previous record (offset = record size), i.e. the longest dependency chains inside one resolve
+// step (pointer-jumping worst case).
+std::vector<uint8_t> makeRecords(size_t size, uint32_t recordBytes) {
+    std::vector<uint8_t> out(size);
+    Rng rng;
+    for (size_t i = 0u; i < size; ++i) {
+        out[i] = (i < recordBytes || i % recordBytes == 7u) ? static_cast<uint8_t>(rng.next()) : out[i - recordBytes];
+    }
+    return out;
+}
+
 std::vector<uint8_t> readFilePrefix(const char* path, size_t maxBytes) {
     std::ifstream f(path, std::ios::binary);
     if (!f) return {};
@@ -207,6 +219,8 @@ int main() {
             verifyV2(runner, "periodic", periodic, bs, lv);
         }
         verifyV2(runner, "longRuns", longRuns, bs, 5u);
+        verifyV2(runner, "records8", makeRecords(300000u, 8u), bs, 5u);
+        verifyV2(runner, "records24", makeRecords(300000u, 24u), bs, 5u);
         verifyV2(runner, "noise", noise, bs, 5u);
         verifyV2(runner, "zeros", zeros, bs, 5u);
     }
@@ -227,6 +241,7 @@ int main() {
     fuzzParity(runner, "text/64K", text, 65536u, 600);
     fuzzParity(runner, "periodic/256K", periodic, 262144u, 600);
     fuzzParity(runner, "longRuns/256K", longRuns, 262144u, 300);
+    fuzzParity(runner, "records24/64K", makeRecords(300000u, 24u), 65536u, 300);
 
     // v1 frames keep going through the v1 shaders.
     {

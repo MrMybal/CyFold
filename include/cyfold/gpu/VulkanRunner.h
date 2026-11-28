@@ -23,6 +23,11 @@ struct VulkanRunnerConfig {
     uint64_t maxScratchBytesPerDispatch = 0u; // default: 256 MiB
     // Maximum time to wait for one frame's GPU work before reporting GpuError.
     uint64_t fenceTimeoutNs = 30'000'000'000ULL;
+    // Benchmarking only: records the frame's dispatches this many times back to back (compute ->
+    // compute barrier between repetitions) in one submission and reports the mean time per
+    // repetition. Keeps the GPU busy long enough to leave its low-power clock states, which otherwise
+    // skew the timing of short isolated submissions by 2-3x. Clamped to [1, 4096].
+    uint32_t benchmarkRepeats = 1u;
 };
 
 struct GpuDecodeStats {

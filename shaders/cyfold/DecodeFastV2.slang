@@ -1,17 +1,25 @@
 // CyFold GPU Compute Decoder — format v2 Fast profile (FastV2, docs/FormatV2.md).
-// 1 workgroup (32 lanes) per independent <= 256 KiB block; owns StoredRaw + Fast blocks of v2 frames.
+// 1 workgroup (128 threads = 4 x 32-lane warps) per independent <= 256 KiB block; owns StoredRaw +
+// Fast blocks of v2 frames.
 //
-// Unlike the v1 decoder (one lane reconstructs the whole block), all 32 lanes decode every block:
-//   Pass 1 (parse)  : tokens are processed 32 at a time, one per lane. FastV2 extensions are one ext8
-//                     byte (+ one ext16 word on 255) per 15 nibble, so every per-token stream cursor
-//                     (ext8, ext16, offset, literal, output position) is an exclusive prefix sum of
-//                     lane-local values. Up to kTokensPerChunk token records land in groupshared.
-//   Pass 2 (resolve): the chunk's output is produced word by word, lanes owning consecutive 32-bit
-//                     words (no byte write races, balanced work even for one long match). A byte is a
-//                     literal (read from the literal stream), already final (output written by an
-//                     earlier step: groupshared ring or VRAM), or a match byte whose source is still
-//                     being produced in this step, which is chased back through the token table
-//                     (each hop moves to a strictly earlier token, so it terminates).
+// Unlike the v1 decoder (one lane reconstructs the whole block), every thread works on every block.
+// The block is processed in chunks of up to kTokensPerChunk tokens:
+//   Preload         : the chunk's token bytes, ext8 bytes and offsets are copied to groupshared with
+//                     one round of independent loads (the parse below then never waits on memory,
+//                     except for the rare ext16 words).
+//   Pass 1 (parse)  : 32 tokens per round, one per lane. FastV2 extensions are one ext8 byte (+ one
+//                     ext16 word on 255) per 15 nibble, so every per-token stream cursor (ext8, ext16,
+//                     offset, literal, output position) is an exclusive prefix sum of lane-local
+//                     values. Each warp computes the same parse redundantly (lane = tid & 31), which
+//                     keeps every running total uniform across the workgroup without cross-warp
+//                     reductions; warp 0 writes the token records.
+//   Pass 2 (resolve): the chunk's output is produced in steps of kStepWords words, threads owning
+//                     consecutive 32-bit words (no byte write races, balanced work even for one long
+//                     match). Each byte takes one hop: it is a literal (literal stream), a copy of an
+//                     already final byte (earlier step, read back from gOutput), or a copy of a byte
+//                     of the current step, recorded as a pointer. Pointers always go strictly backwards,
+//                     so pointer jumping (each round replaces a pointer by its target's entry) resolves
+//                     every chain in <= log2(kStepBytes) rounds, whatever the dependency structure.
 //
 // Security: every count / offset comes from untrusted data and is validated with overflow-free 32-bit
 // arithmetic (all running totals are bounded by 2^22 before they are compared); all loops are bounded;
@@ -26,45 +34,56 @@ import CyFoldShared;
 
 [[vk::push_constant]] cyfold::gpu::DispatchDesc gDispatch;
 
+static const uint kThreads = 128u;          // numthreads (Vulkan guarantees >= 128 invocations)
 static const uint kMaxBlockBytesV2 = 262144u;
 static const uint kTokensPerChunk = 512u;   // token records kept in groupshared per chunk
-static const uint kWordsPerLaneStep = 2u;   // output words per lane between two barriers
-static const uint kStepWords = 32u * kWordsPerLaneStep;
-static const uint kRingWords = 4096u;       // 16 KiB ring of the most recent output words
-static const uint kRingMask = kRingWords - 1u;
+static const uint kWordsPerLaneStep = 2u;   // output words per thread between two barriers
+static const uint kStepWords = kThreads * kWordsPerLaneStep;
+static const uint kStepBytes = kStepWords * 4u;
+static const uint kStepLog2 = 10u;          // kStepBytes == 1 << kStepLog2
+static const uint kPending = 0x80000000u;   // s_pv entry flag: low bits = index of the source byte
 
-groupshared uint s_ring[kRingWords];
 groupshared uint s_tokOut[kTokensPerChunk + 1u]; // output position of the token's first byte (+ sentinel)
 groupshared uint s_tokMatch[kTokensPerChunk];    // output position of the token's first match byte
 groupshared uint s_tokLit[kTokensPerChunk];      // literal-stream index of the token's first literal
 groupshared uint s_tokOff[kTokensPerChunk];      // match offset (0 = no match)
+groupshared uint s_preTok[kTokensPerChunk / 4u + 2u];        // chunk token bytes
+groupshared uint s_preExt8[2u * kTokensPerChunk / 4u + 2u];  // chunk ext8 bytes (<= 2 per token)
+groupshared uint s_preOff[3u * kTokensPerChunk / 4u + 2u];   // chunk offsets (<= 3 bytes per token)
 groupshared uint s_scan[32];
 groupshared uint s_flag;
 groupshared uint s_carry[2];                     // resolved bytes of a word split between two chunks
+// Pointer-jumping entries, 16 bits per step byte (value, or 0x8000 | source index), double-buffered:
+// buffer b holds byte i at s_pv[b * kStepBytes / 2 + i / 2], half i & 1. A thread owns the two uints
+// of each of its words, so there are no sub-word write races.
+groupshared uint s_pv[kStepBytes];
+groupshared uint s_pendStamp[2];                 // "some entry is still pending" (unique stamp per round)
 
 // ---------------------------------------------------------------------------------------------
-// Workgroup collectives (subgroup shuffles when the group is one 32-lane subgroup, else groupshared).
-// Must be called in workgroup-uniform control flow.
+// Warp-level collectives. Every warp feeds identical values (redundant parse), so the result is the
+// same in all threads of the workgroup. useWave: subgroups are exactly the 32-thread warps
+// (lane index == tid & 31); otherwise groupshared fallback. Must be called in uniform control flow.
 // ---------------------------------------------------------------------------------------------
 uint exclusiveScan(uint v, uint tid, bool useWave, out uint total) {
+    uint lane = tid & 31u;
     if (useWave) {
         uint inc = v;
         for (uint d = 1u; d < 32u; d <<= 1u) {
-            uint o = WaveReadLaneAt(inc, tid >= d ? tid - d : tid);
-            if (tid >= d) inc += o;
+            uint o = WaveReadLaneAt(inc, lane >= d ? lane - d : lane);
+            if (lane >= d) inc += o;
         }
         total = WaveReadLaneAt(inc, 31u);
         return inc - v;
     }
-    s_scan[tid] = v;
+    if (tid < 32u) s_scan[tid] = v;
     GroupMemoryBarrierWithGroupSync();
     for (uint d = 1u; d < 32u; d <<= 1u) {
-        uint o = (tid >= d) ? s_scan[tid - d] : 0u;
+        uint o = (tid < 32u && lane >= d) ? s_scan[lane - d] : 0u;
         GroupMemoryBarrierWithGroupSync();
-        s_scan[tid] += o;
+        if (tid < 32u) s_scan[tid] += o;
         GroupMemoryBarrierWithGroupSync();
     }
-    uint incl = s_scan[tid];
+    uint incl = s_scan[lane];
     total = s_scan[31];
     GroupMemoryBarrierWithGroupSync();
     return incl - v;
@@ -83,8 +102,29 @@ bool anyLane(bool b, uint tid, bool useWave) {
     return r;
 }
 
-bool groupIsOneSubgroup(uint tid) {
-    return WaveActiveCountBits(true) == 32u && WaveActiveAllTrue(WaveGetLaneIndex() == tid);
+// Execution + memory barrier at workgroup scope covering storage-buffer and groupshared memory
+// (GLSL barrier() + groupMemoryBarrier()). AllMemoryBarrierWithGroupSync uses Device memory scope,
+// which is not needed for visibility between invocations of one workgroup.
+void workgroupStorageBarrier() {
+    spirv_asm {
+        OpControlBarrier $(2u) $(2u) $(0x148u);
+    };
+}
+
+// Uniform: true when every subgroup is one aligned 32-thread warp.
+bool warpsAreSubgroups(uint tid) {
+    bool mine = WaveActiveCountBits(true) == 32u && WaveActiveAllTrue(WaveGetLaneIndex() == (tid & 31u));
+    if (tid == 0u) s_flag = 1u;
+    GroupMemoryBarrierWithGroupSync();
+    if (!mine) s_flag = 0u;
+    GroupMemoryBarrierWithGroupSync();
+    bool r = s_flag != 0u;
+    GroupMemoryBarrierWithGroupSync();
+    return r;
+}
+
+uint preByte(uint w, uint absPos) {
+    return (w >> ((absPos & 3u) * 8u)) & 0xFFu;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -96,14 +136,12 @@ struct ResolveCtx {
     uint chunkOut0;     // first output byte produced by this chunk
     uint chunkOutEnd;   // one past the last output byte produced by this chunk
     uint chunkTokens;   // token records in groupshared
-    uint memLimit;      // output bytes < memLimit are final (ring / VRAM)
-    uint ringLowWord;   // output words in [ringLowWord, memLimit / 4) are valid in s_ring
+    uint memLimit;      // output bytes < memLimit are final in gOutput
     uint oldCarry;      // bytes [chunkOut0 & ~3, chunkOut0) resolved by the previous chunk
 };
 
 // Final output word wi (wi < memLimit / 4).
 uint loadFinalWord(ResolveCtx c, uint wi) {
-    if (wi >= c.ringLowWord) return s_ring[wi & kRingMask];
     return gOutput.Load(c.dstBase + wi * 4u);
 }
 
@@ -124,7 +162,7 @@ uint loadFinalWordUnaligned(ResolveCtx c, uint q) {
 
 // Largest k in [lo, hi) with s_tokOut[k] <= p (requires s_tokOut[lo] <= p).
 uint findToken(uint p, uint lo, uint hi) {
-    // Short forward probe first: consecutive words of a lane usually stay in the same token.
+    // Short forward probe first: consecutive words of a thread usually stay in the same token.
     [unroll]
     for (uint i = 0u; i < 2u; ++i) {
         if (lo + 1u >= hi || s_tokOut[lo + 1u] > p) return lo;
@@ -137,59 +175,117 @@ uint findToken(uint p, uint lo, uint hi) {
     return lo;
 }
 
-// Value of output byte p of the current chunk (bytes >= chunkOutEnd read as 0).
-uint resolveByte(ResolveCtx c, uint p) {
-    if (p >= c.chunkOutEnd) return 0u;
-    uint hi = c.chunkTokens;
-    // Each hop moves to a strictly earlier token: kTokensPerChunk + 2 iterations always suffice.
-    for (uint guard = 0u; guard < kTokensPerChunk + 2u; ++guard) {
-        if (p < c.memLimit) return loadFinalByte(c, p);
-        if (p < c.chunkOut0) return (c.oldCarry >> ((p & 3u) * 8u)) & 0xFFu;
-        uint k = findToken(p, 0u, hi);
-        uint ms = s_tokMatch[k];
-        if (p < ms) {
-            return cyfold::readU8(gCompressed, c.litPtr + s_tokLit[k] + (p - s_tokOut[k]));
-        }
-        uint off = s_tokOff[k]; // >= 1 and <= ms (validated in pass 1)
-        uint q = p - off;
-        if (q >= ms) q = (ms - off) + ((p - ms) % off); // periodic self-overlapping match
-        p = q;
-        hi = k + 1u;
-    }
-    return 0u; // unreachable for validated token tables
+uint carryByte(ResolveCtx c, uint p) {
+    return (c.oldCarry >> ((p & 3u) * 8u)) & 0xFFu;
 }
 
-// Value of output word w of the current chunk; `hint` is a token index <= the token of byte 4w.
-uint resolveWord(ResolveCtx c, uint w, inout uint hint) {
+// Single hop for match byte p of token k (p in its match part): final value, or kPending | step
+// index of the source byte. Further hops are left to the pointer-jumping rounds: chasing them here
+// diverges badly (measured slower).
+uint matchHop(ResolveCtx c, uint p, uint k) {
+    uint ms = s_tokMatch[k];
+    uint off = s_tokOff[k]; // 1 <= off <= ms (validated in pass 1)
+    uint q = p - off;
+    if (q >= ms) q = (ms - off) + ((p - ms) % off); // periodic self-overlapping match
+    if (q < c.memLimit) return loadFinalByte(c, q);
+    if (q < c.chunkOut0) return carryByte(c, q);
+    return kPending | (q - c.memLimit); // memLimit <= q < p < memLimit + kStepBytes
+}
+
+// Single hop for byte p of the current step (p >= memLimit, chunkOut0 <= p < chunkOutEnd);
+// k is a token index <= the token of p and is advanced to it.
+uint firstHop(ResolveCtx c, uint p, inout uint k) {
+    while (k + 1u < c.chunkTokens && s_tokOut[k + 1u] <= p) k += 1u;
+    uint ms = s_tokMatch[k];
+    if (p < ms) {
+        return cyfold::readU8(gCompressed, c.litPtr + s_tokLit[k] + (p - s_tokOut[k]));
+    }
+    return matchHop(c, p, k);
+}
+
+uint4 wordBytes(uint v) {
+    return uint4(v & 0xFFu, (v >> 8u) & 0xFFu, (v >> 16u) & 0xFFu, v >> 24u);
+}
+
+bool anyPending(uint4 e) {
+    return ((e.x | e.y | e.z | e.w) & kPending) != 0u;
+}
+
+// First-hop entries of output word w of the current step; `hint` is a token index <= the token of
+// byte 4w. Whole-word fast paths: literal run, or match whose source word is already final.
+uint4 resolveWordHop(ResolveCtx c, uint w, inout uint hint) {
     uint p0 = w * 4u;
     if (p0 >= c.chunkOut0 && p0 + 4u <= c.chunkOutEnd) {
         uint k = findToken(p0, hint, c.chunkTokens);
         hint = k;
         uint ms = s_tokMatch[k];
         if (p0 + 4u <= ms) {
-            return cyfold::readU32Unaligned(gCompressed, c.litPtr + s_tokLit[k] + (p0 - s_tokOut[k]));
+            return wordBytes(cyfold::readU32Unaligned(gCompressed, c.litPtr + s_tokLit[k] + (p0 - s_tokOut[k])));
         }
         if (p0 >= ms && p0 + 4u <= s_tokOut[k + 1u]) {
             uint off = s_tokOff[k];
             if (off >= 4u && p0 - off + 4u <= c.memLimit) {
-                return loadFinalWordUnaligned(c, p0 - off);
+                return wordBytes(loadFinalWordUnaligned(c, p0 - off));
             }
-            if (off == 1u && p0 - 1u < c.memLimit) {
-                uint b = loadFinalByte(c, p0 - 1u);
-                return b * 0x01010101u;
-            }
+            return uint4(matchHop(c, p0, k), matchHop(c, p0 + 1u, k),
+                         matchHop(c, p0 + 2u, k), matchHop(c, p0 + 3u, k));
         }
     }
-    uint v = 0u;
+    // Word straddling token / chunk boundaries: byte by byte, tokens found incrementally.
+    uint4 r = uint4(0u, 0u, 0u, 0u);
+    bool found = false;
+    uint k = hint;
     [unroll]
     for (uint i = 0u; i < 4u; ++i) {
-        v |= resolveByte(c, p0 + i) << (i * 8u);
+        uint p = p0 + i;
+        uint v = 0u; // bytes >= chunkOutEnd read 0
+        if (p < c.chunkOut0) {
+            v = carryByte(c, p);
+        } else if (p < c.chunkOutEnd) {
+            if (!found) {
+                k = findToken(p, hint, c.chunkTokens);
+                found = true;
+            }
+            v = firstHop(c, p, k);
+        }
+        r[i] = v;
     }
-    return v;
+    if (found) hint = k;
+    return r;
+}
+
+uint encodeEntry(uint e) {
+    return ((e & kPending) != 0u) ? (0x8000u | (e & (kStepBytes - 1u))) : (e & 0xFFu);
+}
+
+uint loadEntry(uint buf, uint i) {
+    uint h = (s_pv[buf * (kStepBytes / 2u) + (i >> 1u)] >> ((i & 1u) * 16u)) & 0xFFFFu;
+    return ((h & 0x8000u) != 0u) ? (kPending | (h & (kStepBytes - 1u))) : h;
+}
+
+uint4 jumpEntries(uint buf, uint4 e) {
+    uint4 r = e;
+    if ((e.x & kPending) != 0u) r.x = loadEntry(buf, e.x & (kStepBytes - 1u));
+    if ((e.y & kPending) != 0u) r.y = loadEntry(buf, e.y & (kStepBytes - 1u));
+    if ((e.z & kPending) != 0u) r.z = loadEntry(buf, e.z & (kStepBytes - 1u));
+    if ((e.w & kPending) != 0u) r.w = loadEntry(buf, e.w & (kStepBytes - 1u));
+    return r;
+}
+
+// Entries of step word `wordIdx` into buffer `buf`.
+void storeEntries(uint buf, uint wordIdx, uint4 e) {
+    uint base = buf * (kStepBytes / 2u) + wordIdx * 2u;
+    s_pv[base] = encodeEntry(e.x) | (encodeEntry(e.y) << 16u);
+    s_pv[base + 1u] = encodeEntry(e.z) | (encodeEntry(e.w) << 16u);
+}
+
+// Packs four resolved entries (pending bits cannot remain after the jumping rounds; masked anyway).
+uint packEntries(uint4 e) {
+    return (e.x & 0xFFu) | ((e.y & 0xFFu) << 8u) | ((e.z & 0xFFu) << 16u) | ((e.w & 0xFFu) << 24u);
 }
 
 // ---------------------------------------------------------------------------------------------
-// FastV2 block decoder: all 32 lanes, uniform control flow, returns the same status in every lane.
+// FastV2 block decoder: all threads, uniform control flow, returns the same status in every thread.
 // ---------------------------------------------------------------------------------------------
 uint decodeFastV2Parallel(uint payloadOff, uint payloadSize, uint dstBase, uint outSize, uint tid) {
     if (payloadSize < 32u) return 401u;
@@ -216,7 +312,8 @@ uint decodeFastV2Parallel(uint payloadOff, uint payloadSize, uint dstBase, uint 
     uint ext8Ptr = tokensPtr + tokenCount;
     uint litPtr = ext8Ptr + ext8Count;
 
-    bool useWave = groupIsOneSubgroup(tid);
+    bool useWave = warpsAreSubgroups(tid);
+    uint lane = tid & 31u;
 
     uint tokBase = 0u;
     uint ext8Base = 0u;
@@ -227,9 +324,12 @@ uint decodeFastV2Parallel(uint payloadOff, uint payloadSize, uint dstBase, uint 
     uint chunkIdx = 0u;
     uint err = 0u;
 
+    uint stepCounter = 0u; // uniform; makes every s_pendStamp value unique within the block
     if (tid == 0u) {
         s_carry[0] = 0u;
         s_carry[1] = 0u;
+        s_pendStamp[0] = 0xFFFFFFFFu;
+        s_pendStamp[1] = 0xFFFFFFFFu;
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -237,11 +337,35 @@ uint decodeFastV2Parallel(uint payloadOff, uint payloadSize, uint dstBase, uint 
         uint chunkTokens = min(kTokensPerChunk, tokenCount - tokBase);
         uint chunkOut0 = outBase;
 
-        // ---------------- Pass 1: parallel token parse
+        // ---------------- Preload (one round of independent loads). Every loaded word holds at least
+        // one byte of its stream, which lies inside the validated payload.
+        uint tokStart = tokensPtr + tokBase;
+        uint tokA = tokStart & ~3u;
+        uint tokWords = (tokStart + chunkTokens - tokA + 3u) >> 2u;              // <= 129
+        uint ext8Avail = min(2u * chunkTokens, ext8Count - ext8Base);
+        uint ext8Start = ext8Ptr + ext8Base;
+        uint ext8A = ext8Start & ~3u;
+        uint ext8Words = ext8Avail == 0u ? 0u : (ext8Start + ext8Avail - ext8A + 3u) >> 2u; // <= 257
+        uint offAvail = min(chunkTokens, matchCount - offBase);
+        uint offStart = offsetsPtr + offBase * offsetWidth;
+        uint offA = offStart & ~3u;
+        uint offWords = offAvail == 0u ? 0u : (offStart + offAvail * offsetWidth - offA + 3u) >> 2u; // <= 385
+        for (uint i = tid; i < tokWords; i += kThreads) s_preTok[i] = gCompressed.Load(tokA + i * 4u);
+        for (uint i = tid; i < ext8Words; i += kThreads) s_preExt8[i] = gCompressed.Load(ext8A + i * 4u);
+        for (uint i = tid; i < offWords; i += kThreads) s_preOff[i] = gCompressed.Load(offA + i * 4u);
+        uint ext8Chunk0 = ext8Base;
+        uint offChunk0 = offBase;
+        GroupMemoryBarrierWithGroupSync();
+
+        // ---------------- Pass 1: parallel token parse (redundant in every warp)
         for (uint r = 0u; r < chunkTokens; r += 32u) {
-            uint t = r + tid;
+            uint t = r + lane;
             bool active = t < chunkTokens;
-            uint tok = active ? cyfold::readU8(gCompressed, tokensPtr + tokBase + t) : 0u;
+            uint tok = 0u;
+            if (active) {
+                uint x = tokStart + t;
+                tok = preByte(s_preTok[(x - tokA) >> 2u], x);
+            }
             uint ln = tok >> 4u;
             uint mn = tok & 0x0Fu;
             uint litExt = (ln == 15u) ? 1u : 0u;
@@ -257,11 +381,14 @@ uint decodeFastV2Parallel(uint payloadOff, uint payloadSize, uint dstBase, uint 
             uint litE = 0u;
             uint matE = 0u;
             if (litExt + matExt > 0u) {
+                // e8 - ext8Chunk0 < 2 * chunkTokens, so in range of the preload when <= ext8Count.
                 if (e8 + litExt + matExt > ext8Count) {
                     bad = true;
                 } else {
-                    if (litExt != 0u) litE = cyfold::readU8(gCompressed, ext8Ptr + e8);
-                    if (matExt != 0u) matE = cyfold::readU8(gCompressed, ext8Ptr + e8 + litExt);
+                    uint x = ext8Start + (e8 - ext8Chunk0);
+                    if (litExt != 0u) litE = preByte(s_preExt8[(x - ext8A) >> 2u], x);
+                    x += litExt;
+                    if (matExt != 0u) matE = preByte(s_preExt8[(x - ext8A) >> 2u], x);
                 }
             }
             uint litWide = (litExt != 0u && litE == 255u) ? 1u : 0u;
@@ -286,7 +413,13 @@ uint decodeFastV2Parallel(uint payloadOff, uint payloadSize, uint dstBase, uint 
                 if (offIdx >= matchCount) {
                     bad = true;
                 } else {
-                    offset = cyfold::readU32Unaligned(gCompressed, offsetsPtr + offIdx * offsetWidth);
+                    // offIdx - offChunk0 < chunkTokens and < matchCount - offChunk0: inside the preload.
+                    uint x = offStart + (offIdx - offChunk0) * offsetWidth;
+                    uint wi = (x - offA) >> 2u;
+                    uint sh = (x & 3u) * 8u;
+                    uint w0 = s_preOff[wi];
+                    uint w1 = s_preOff[wi + 1u]; // slack word; only used for bytes inside the preload
+                    offset = (sh == 0u) ? w0 : ((w0 >> sh) | (w1 << (32u - sh)));
                     offset = (offsetWidth == 3u) ? (offset & 0xFFFFFFu) : (offset & 0xFFFFu);
                 }
             }
@@ -307,10 +440,12 @@ uint decodeFastV2Parallel(uint payloadOff, uint payloadSize, uint dstBase, uint 
             if (active && !bad) {
                 if (litSrc + litLen > literalCount || matchStart + matchLen > outSize) bad = true;
                 if (hasMatch != 0u && (offset == 0u || offset > matchStart)) bad = true;
-                s_tokOut[t] = outStart;
-                s_tokMatch[t] = matchStart;
-                s_tokLit[t] = litSrc;
-                s_tokOff[t] = offset;
+                if (tid < 32u) {
+                    s_tokOut[t] = outStart;
+                    s_tokMatch[t] = matchStart;
+                    s_tokLit[t] = litSrc;
+                    s_tokOff[t] = offset;
+                }
             }
 
             ext8Base += tot0 & 0xFFu;
@@ -350,22 +485,59 @@ uint decodeFastV2Parallel(uint payloadOff, uint payloadSize, uint dstBase, uint 
         uint hint = 0u;
         for (uint stepWord = wFirst; stepWord <= wLast; stepWord += kStepWords) {
             c.memLimit = stepWord * 4u;
-            c.ringLowWord = (stepWord + kStepWords > kRingWords) ? (stepWord + kStepWords - kRingWords) : 0u;
+            uint stamp = stepCounter << 4u; // <= 2^14 steps per block: no wrap, never 0xFFFFFFFF
+            stepCounter += 1u;
+
+            // First hop of every owned byte (registers + s_pv).
+            uint4 e[kWordsPerLaneStep];
+            bool pending = false;
             [unroll]
             for (uint j = 0u; j < kWordsPerLaneStep; ++j) {
-                uint w = stepWord + j * 32u + tid;
+                uint w = stepWord + j * kThreads + tid;
+                e[j] = uint4(0u, 0u, 0u, 0u);
                 if (w <= wLast) {
-                    uint v = resolveWord(c, w, hint);
+                    e[j] = resolveWordHop(c, w, hint);
+                    pending = pending || anyPending(e[j]);
+                    storeEntries(0u, j * kThreads + tid, e[j]);
+                }
+            }
+            if (pending) s_pendStamp[0] = stamp;
+            GroupMemoryBarrierWithGroupSync();
+
+            if (s_pendStamp[0] == stamp) {
+                // Pointer jumping: chains inside the step are < kStepBytes long, so kStepLog2 + 1
+                // rounds always suffice. Round r reads buffer (r - 1) & 1 and writes buffer r & 1; the
+                // stamp slots alternate the same way, so one barrier per round is enough.
+                for (uint r = 1u; r <= kStepLog2 + 1u; ++r) {
+                    bool still = false;
+                    [unroll]
+                    for (uint j = 0u; j < kWordsPerLaneStep; ++j) {
+                        if (stepWord + j * kThreads + tid <= wLast) {
+                            e[j] = jumpEntries((r - 1u) & 1u, e[j]);
+                            still = still || anyPending(e[j]);
+                            storeEntries(r & 1u, j * kThreads + tid, e[j]);
+                        }
+                    }
+                    if (still) s_pendStamp[r & 1u] = stamp + r;
+                    GroupMemoryBarrierWithGroupSync();
+                    if (s_pendStamp[r & 1u] != stamp + r) break;
+                }
+            }
+
+            [unroll]
+            for (uint j = 0u; j < kWordsPerLaneStep; ++j) {
+                uint w = stepWord + j * kThreads + tid;
+                if (w <= wLast) {
+                    uint v = packEntries(e[j]);
                     if (w == wLast && tailIsCarry) {
                         s_carry[(chunkIdx + 1u) & 1u] = v;
                     } else {
-                        s_ring[w & kRingMask] = v;
                         gOutput.Store(dstBase + w * 4u, v);
                     }
                 }
             }
-            // Storage + groupshared barrier: this step's words are final for the next step / chunk.
-            AllMemoryBarrierWithGroupSync();
+            // This step's words are final for the next step / chunk (also protects s_pv reuse).
+            workgroupStorageBarrier();
         }
 
         tokBase += chunkTokens;
@@ -392,7 +564,7 @@ uint validateBlockRangesV2(cyfold::gpu::DispatchDesc dd, cyfold::gpu::BlockDesc 
 }
 
 [shader("compute")]
-[numthreads(32, 1, 1)]
+[numthreads(128, 1, 1)]
 void csDecodeFastV2(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadID) {
     uint tid = localId.x;
     uint errCount = 0u;
@@ -426,10 +598,19 @@ void csDecodeFastV2(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadID
             if (tid == 0u) gErrorFlags[blockIdx] = 2u;
             return;
         }
-        cyfold::copyRawFromCompressed(
-            gCompressed, desc.compressedOffsetLo,
-            gOutput, desc.uncompressedOffsetLo,
-            desc.uncompressedSize, tid);
+        uint fullWords = desc.uncompressedSize >> 2u;
+        for (uint w = tid; w < fullWords; w += kThreads) {
+            gOutput.Store(desc.uncompressedOffsetLo + w * 4u,
+                          cyfold::readU32Unaligned(gCompressed, desc.compressedOffsetLo + w * 4u));
+        }
+        uint tail = desc.uncompressedSize & 3u;
+        if (tail > 0u && tid == 0u) {
+            uint word = 0u;
+            for (uint k = 0u; k < tail; ++k) {
+                word |= cyfold::readU8(gCompressed, desc.compressedOffsetLo + fullWords * 4u + k) << (k * 8u);
+            }
+            gOutput.Store(desc.uncompressedOffsetLo + fullWords * 4u, word);
+        }
         if (tid == 0u) gErrorFlags[blockIdx] = 0u;
         return;
     }

@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -56,6 +57,20 @@ std::vector<uint8_t> loadCorpus(const std::filesystem::path& path) {
     return data;
 }
 
+std::string envValue(const char* name) {
+#if defined(_MSC_VER)
+    char* v = nullptr;
+    size_t len = 0u;
+    std::string out;
+    if (_dupenv_s(&v, &len, name) == 0 && v != nullptr) out = v;
+    std::free(v);
+    return out;
+#else
+    const char* v = std::getenv(name);
+    return v != nullptr ? std::string(v) : std::string();
+#endif
+}
+
 double secondsSince(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
@@ -90,12 +105,20 @@ int main(int argc, char** argv) {
     }
     const uint32_t hwThreads = std::max(1u, std::thread::hardware_concurrency());
     cyfold::DefaultJobSystem jobs(hwThreads);
+    // Shader experiments only: CYFOLD_BENCH_NOVERIFY=1 skips the GPU output comparison;
+    // CYFOLD_BENCH_CONFIGS=n limits the run to the first n configurations.
+    const bool verifyGpu = envValue("CYFOLD_BENCH_NOVERIFY").empty();
+    const std::string cfgEnv = envValue("CYFOLD_BENCH_CONFIGS");
+    const size_t maxConfigs = cfgEnv.empty() ? 4u : std::strtoul(cfgEnv.c_str(), nullptr, 10);
 
 #if defined(CYFOLD_HAS_VULKAN_RUNNER) && CYFOLD_HAS_VULKAN_RUNNER
     cyfold::gpu::VulkanRunner runner;
     cyfold::gpu::VulkanRunnerConfig cfg{};
     cfg.shaderSpvDir = CYFOLD_SHADER_BINARY_DIR;
     cfg.enableValidation = false;
+    // Each timed submission repeats the decode back to back (>= ~0.3 s of GPU work at the largest
+    // request) so the GPU runs at its P0 clocks; reported times are per repetition.
+    cfg.benchmarkRepeats = 64u;
     const bool hasGpu = runner.initialize(cfg).isOk();
     if (hasGpu) std::cout << "GPU: " << runner.deviceName() << "\n";
 #else
@@ -125,7 +148,8 @@ int main(int argc, char** argv) {
                   << "GPU GB/s" << std::setw(12) << "GPU 1MiB ms" << std::setw(12) << "GPU 4MiB ms" << std::setw(13)
                   << "GPU 16MiB ms" << "\n";
 
-        for (const Config& c : configs) {
+        for (size_t ci = 0u; ci < std::min<size_t>(maxConfigs, 4u); ++ci) {
+            const Config& c = configs[ci];
             cyfold::CompressOptions o{};
             o.profile = cyfold::Profile::Fast;
             o.level = 5u;
@@ -167,11 +191,17 @@ int main(int argc, char** argv) {
 #if defined(CYFOLD_HAS_VULKAN_RUNNER) && CYFOLD_HAS_VULKAN_RUNNER
             if (hasGpu) {
                 auto bestKernel = [&](const std::vector<uint8_t>& f, const std::vector<uint8_t>& expect) {
+                    // Keep the GPU busy ~0.5 s first: short isolated submissions run at low clocks.
+                    const auto warmEnd = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+                    while (std::chrono::steady_clock::now() < warmEnd) {
+                        std::vector<uint8_t> g;
+                        if (!runner.decompressFrame(f, g, nullptr, lim).isOk()) return -1.0;
+                    }
                     double best = 1e30;
-                    for (int r = 0; r < 7; ++r) {
+                    for (int r = 0; r < 5; ++r) {
                         std::vector<uint8_t> g;
                         cyfold::gpu::GpuDecodeStats st{};
-                        if (!runner.decompressFrame(f, g, &st, lim).isOk() || g != expect) return -1.0;
+                        if (!runner.decompressFrame(f, g, &st, lim).isOk() || (verifyGpu && g != expect)) return -1.0;
                         best = std::min(best, st.gpuKernelMs);
                     }
                     return best;
