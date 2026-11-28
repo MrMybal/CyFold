@@ -7,6 +7,7 @@
 
 #include "cyfold/codec/BalancedCodec.h"
 #include "cyfold/codec/FastCodec.h"
+#include "cyfold/codec/FastV2Codec.h"
 #include "cyfold/codec/StructuredCodec.h"
 #include "cyfold/codec/TextureCodec.h"
 #include "cyfold/core/Cpu.h"
@@ -265,10 +266,34 @@ Status decodeBlockPayload(
     }
 }
 
+Status decodeBlockPayload(
+    std::span<const uint8_t> payload,
+    const gpu::BlockDesc& desc,
+    std::span<uint8_t> output,
+    uint32_t formatVersion) {
+    if (formatVersion == 1u) {
+        return decodeBlockPayload(payload, desc, output);
+    }
+    if (formatVersion != 2u) {
+        return Status::error(ErrorCode::UnsupportedVersion, "Unsupported .cyfold format version");
+    }
+    if (output.size() < desc.uncompressedSize) {
+        return Status::error(ErrorCode::OutputBufferTooSmall, "Block output buffer is too small");
+    }
+    switch (desc.blockCodecMode & 0xFFu) {
+        case gpu::kBlockModeStoredRaw:
+            return decodeBlockPayload(payload, desc, output);
+        case gpu::kBlockModeFast:
+            return decodeFastV2Block(payload, output.first(desc.uncompressedSize));
+        default:
+            return Status::error(ErrorCode::UnsupportedProfile, "Block codec mode not defined in format v2");
+    }
+}
+
 } // namespace detail
 
 size_t maxCompressedSize(size_t inputSize, uint32_t blockSize) noexcept {
-    const uint32_t effectiveBlockSize = isValidBlockSize(blockSize) ? blockSize : kDefaultBlockSize;
+    const uint32_t effectiveBlockSize = isValidBlockSizeForVersion(blockSize, 2u) ? blockSize : kDefaultBlockSize;
     const size_t blockCount =
         inputSize == 0u ? 0u : ((inputSize + effectiveBlockSize - 1u) / effectiveBlockSize);
     const size_t headerBytes = sizeof(gpu::FrameHeader);
@@ -295,7 +320,7 @@ Status validateFrameHeader(
         return Status::error(ErrorCode::InvalidMagic, "Invalid .cyfold frame magic");
     }
     const uint32_t formatVersion = (hdr.magic1 >> 24u) & 0xFFu;
-    if (formatVersion != 1u) {
+    if (formatVersion != 1u && formatVersion != 2u) {
         return Status::error(ErrorCode::UnsupportedVersion, "Unsupported .cyfold format version");
     }
 
@@ -306,7 +331,7 @@ Status validateFrameHeader(
         }
     }
 
-    if (!isValidBlockSize(hdr.blockSize) || hdr.blockSize > limits.maxBlockSize) {
+    if (!isValidBlockSizeForVersion(hdr.blockSize, formatVersion) || hdr.blockSize > limits.maxBlockSize) {
         return Status::error(ErrorCode::CorruptedHeader, "Invalid or disallowed blockSize");
     }
 
@@ -347,6 +372,9 @@ Status validateFrameHeader(
     if (profileRaw > static_cast<uint8_t>(Profile::Auto)) {
         return Status::error(ErrorCode::UnsupportedProfile, "Unknown profile id in FrameHeader");
     }
+    if (formatVersion == 2u && profileRaw != static_cast<uint8_t>(Profile::Fast)) {
+        return Status::error(ErrorCode::UnsupportedProfile, "Format v2 frames only define Profile::Fast");
+    }
 
     // The block directory always follows the header immediately (spec: directoryOffset == 48);
     // GPU decoders address it with 32-bit word loads, so any other value is rejected.
@@ -383,6 +411,7 @@ Result<FrameInfo> parseFrame(
     const uint8_t profileRaw = static_cast<uint8_t>(hdr.profileAndFlags & 0xFFu);
 
     FrameInfo info{};
+    info.formatVersion = static_cast<uint8_t>((hdr.magic1 >> 24u) & 0xFFu);
     info.uncompressedSize = uncompressedSize;
     info.blockSize = hdr.blockSize;
     info.blockCount = hdr.blockCount;
@@ -427,6 +456,9 @@ Result<FrameInfo> parseFrame(
         if (mode > gpu::kBlockModeTexture) {
             return Status::error(ErrorCode::UnsupportedProfile, "Unknown BlockCodecMode in directory");
         }
+        if (info.formatVersion == 2u && mode != gpu::kBlockModeStoredRaw && mode != gpu::kBlockModeFast) {
+            return Status::error(ErrorCode::UnsupportedProfile, "BlockCodecMode not defined in format v2");
+        }
 
         info.blocks[i] = b;
         runningUncompressed += b.uncompressedSize;
@@ -448,7 +480,7 @@ Status decodeOneBlock(
     std::span<uint8_t> outSlice,
     const DecodeLimits& limits) {
     const gpu::BlockDesc& desc = info.blocks[bi];
-    Status st = detail::decodeBlockPayload(payload, desc, outSlice);
+    Status st = detail::decodeBlockPayload(payload, desc, outSlice, info.formatVersion);
     if (!st.isOk()) {
         return st;
     }
@@ -585,8 +617,17 @@ Result<size_t> decompressBlock(
 Result<std::vector<uint8_t>> compress(
     std::span<const uint8_t> input,
     const CompressOptions& options) {
-    if (!isValidBlockSize(options.blockSize)) {
-        return Status::error(ErrorCode::InvalidArgument, "blockSize must be 16384, 32768, or 65536");
+    if (options.formatVersion != 1u && options.formatVersion != 2u) {
+        return Status::error(ErrorCode::InvalidArgument, "formatVersion must be 1 or 2");
+    }
+    const bool v2 = options.formatVersion == 2u;
+    if (!isValidBlockSizeForVersion(options.blockSize, options.formatVersion)) {
+        return Status::error(ErrorCode::InvalidArgument,
+                             v2 ? "blockSize must be 16384, 32768, 65536, 131072 or 262144"
+                                : "blockSize must be 16384, 32768, or 65536");
+    }
+    if (v2 && options.profile != Profile::Fast) {
+        return Status::error(ErrorCode::InvalidArgument, "Format v2 (prototype) supports Profile::Fast only");
     }
     if (options.level < 1u || options.level > 9u) {
         return Status::error(ErrorCode::InvalidArgument, "Compression level must be in [1, 9]");
@@ -722,8 +763,12 @@ Result<std::vector<uint8_t>> compress(
             dst.blockChecksum32 = static_cast<uint32_t>(xxh64(slice));
         }
 
-        Status st = detail::encodeBlock(
-            slice, options, dst.payload, dst.mode, dst.subMode, dst.param0, dst.param1);
+        Status st = v2 ? encodeFastV2Block(slice, options.level, dst.payload)
+                       : detail::encodeBlock(slice, options, dst.payload, dst.mode, dst.subMode, dst.param0,
+                                             dst.param1);
+        if (v2) {
+            dst.mode = BlockCodecMode::Fast;
+        }
         if (!st.isOk()) {
             dst.status = std::move(st);
             return;
@@ -787,7 +832,7 @@ Result<std::vector<uint8_t>> compress(
 
     gpu::FrameHeader hdr{};
     hdr.magic0 = gpu::kFrameMagic0;
-    hdr.magic1 = gpu::kFrameMagic1;
+    hdr.magic1 = v2 ? gpu::kFrameMagic1V2 : gpu::kFrameMagic1;
     hdr.uncompressedSizeLo = static_cast<uint32_t>(totalSize & 0xFFFFFFFFULL);
     hdr.uncompressedSizeHi = static_cast<uint32_t>((totalSize >> 32u) & 0xFFFFFFFFULL);
     hdr.blockSize = blockSize;

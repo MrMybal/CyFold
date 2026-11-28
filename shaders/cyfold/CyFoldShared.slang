@@ -36,6 +36,7 @@ public static const uint kShaderIdFast = 0u;
 public static const uint kShaderIdRans32 = 1u;
 public static const uint kShaderIdStructured = 2u;
 public static const uint kShaderIdTexture = 3u;
+public static const uint kShaderIdFastV2 = 4u;               // format v2 frames: StoredRaw + FastV2
 
 // Block-mode routing: each block is decoded by exactly one shader (the host plans one or more
 // dispatches per shader). Workgroups whose block is owned by another shader exit without writing.
@@ -51,6 +52,9 @@ public bool shaderOwnsMode(uint shaderId, uint mode) {
     }
     if (shaderId == kShaderIdTexture) {
         return mode == cyfold::gpu::kBlockModeTexture;
+    }
+    if (shaderId == kShaderIdFastV2) {
+        return mode == cyfold::gpu::kBlockModeStoredRaw || mode == cyfold::gpu::kBlockModeFast;
     }
     return false;
 }
@@ -216,6 +220,14 @@ public uint checkDirectoryEntry(cyfold::gpu::DispatchDesc dd, uint inputBytes, u
     if ((dd.directoryOffset & 3u) != 0u || dd.directoryOffset > dd.frameByteSize) return 11u;
     uint entries = (dd.frameByteSize - dd.directoryOffset) >> 5u;
     if (blockIdx >= entries) return 11u;
+    return 0u;
+}
+
+// Checks the .cyfold format version byte (magic1 bits 24..31) of the frame at offset 0 of `frameBuf`:
+// a frame routed to a shader of the wrong format version is rejected instead of misparsed.
+public uint checkFrameVersion(ByteAddressBuffer frameBuf, uint frameByteSize, uint expectedVersion) {
+    if (frameByteSize < 48u) return 16u;
+    if ((frameBuf.Load(4u) >> 24u) != expectedVersion) return 16u;
     return 0u;
 }
 

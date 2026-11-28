@@ -69,6 +69,7 @@ add_library(cyfold_core STATIC
     src/core/Scratch.cpp
     src/codec/FrameCodec.cpp
     src/codec/FastCodec.cpp
+    src/codec/FastV2Codec.cpp
     src/codec/Rans32.cpp
     src/codec/BalancedCodec.cpp
     src/codec/StructuredCodec.cpp
@@ -148,6 +149,7 @@ if(CYFOLD_HAS_SLANGC AND (CYFOLD_BUILD_GPU_TESTS OR CYFOLD_BUILD_MEASUREMENTS OR
     set(_spv_rans "${_cyfold_shader_out_dir}/DecodeRans32.cs.spv")
     set(_spv_struct "${_cyfold_shader_out_dir}/DecodeStructured.cs.spv")
     set(_spv_tex "${_cyfold_shader_out_dir}/DecodeTexture.cs.spv")
+    set(_spv_fast_v2 "${_cyfold_shader_out_dir}/DecodeFastV2.cs.spv")
 
     cyfold_compile_slang_shader(
         SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyfold/DecodeFast.slang"
@@ -169,9 +171,14 @@ if(CYFOLD_HAS_SLANGC AND (CYFOLD_BUILD_GPU_TESTS OR CYFOLD_BUILD_MEASUREMENTS OR
         ENTRY csDecodeTexture STAGE compute OUTPUT "${_spv_tex}"
         INCLUDE_DIRS ${_cyfold_shader_includes} DEPENDS ${_cyfold_shader_deps}
     )
+    cyfold_compile_slang_shader(
+        SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyfold/DecodeFastV2.slang"
+        ENTRY csDecodeFastV2 STAGE compute OUTPUT "${_spv_fast_v2}"
+        INCLUDE_DIRS ${_cyfold_shader_includes} DEPENDS ${_cyfold_shader_deps}
+    )
 
     add_custom_target(cyfold_compiled_shaders ALL
-        DEPENDS "${_spv_fast}" "${_spv_rans}" "${_spv_struct}" "${_spv_tex}"
+        DEPENDS "${_spv_fast}" "${_spv_rans}" "${_spv_struct}" "${_spv_tex}" "${_spv_fast_v2}"
     )
 endif()
 
@@ -236,6 +243,7 @@ if(CYFOLD_BUILD_TESTS OR CYFOLD_BUILD_GPU_TESTS)
         cyfold_add_test(cyfold_domain_regression tests/DomainRegression.cpp)
         cyfold_add_test(cyfold_security_fuzz_regression tests/SecurityFuzzRegression.cpp)
         cyfold_add_test(cyfold_runtime_regression tests/RuntimeRegression.cpp)
+        cyfold_add_test(cyfold_format_v2_regression tests/FormatV2Regression.cpp)
         if(TARGET CyFold::CyKiveCodec)
             cyfold_add_test(cyfold_cykive_bridge_regression tests/CyKiveBridgeRegression.cpp CyFold::CyKiveCodec)
         endif()
@@ -249,6 +257,13 @@ if(CYFOLD_BUILD_TESTS OR CYFOLD_BUILD_GPU_TESTS)
         if(TARGET cyfold_compiled_shaders)
             add_dependencies(cyfold_gpu_parity_regression cyfold_compiled_shaders)
         endif()
+        cyfold_add_test(cyfold_gpu_format_v2_regression tests/GpuFormatV2Regression.cpp CyFold::VulkanRunner)
+        target_compile_definitions(cyfold_gpu_format_v2_regression PRIVATE
+            CYFOLD_SHADER_BINARY_DIR="${_cyfold_shader_out_dir}"
+        )
+        if(TARGET cyfold_compiled_shaders)
+            add_dependencies(cyfold_gpu_format_v2_regression cyfold_compiled_shaders)
+        endif()
     endif()
 endif()
 
@@ -256,6 +271,18 @@ endif()
 # Measurements Benchmark Suite (opt-in)
 # ---------------------------------------------------------------------------
 if(CYFOLD_BUILD_MEASUREMENTS)
+    add_executable(cyfold_format_v2_bench tests/FormatV2Bench.cpp)
+    cyfold_apply_compiler_flags(cyfold_format_v2_bench)
+    target_link_libraries(cyfold_format_v2_bench PRIVATE CyFold::CyFold)
+    if(TARGET CyFold::VulkanRunner AND TARGET cyfold_compiled_shaders)
+        target_link_libraries(cyfold_format_v2_bench PRIVATE CyFold::VulkanRunner)
+        target_compile_definitions(cyfold_format_v2_bench PRIVATE
+            CYFOLD_HAS_VULKAN_RUNNER=1
+            CYFOLD_SHADER_BINARY_DIR="${_cyfold_shader_out_dir}"
+        )
+        add_dependencies(cyfold_format_v2_bench cyfold_compiled_shaders)
+    endif()
+
     add_executable(cyfold_measurements tests/Measurements.cpp)
     cyfold_apply_compiler_flags(cyfold_measurements)
     target_link_libraries(cyfold_measurements PRIVATE CyFold::CyFold)

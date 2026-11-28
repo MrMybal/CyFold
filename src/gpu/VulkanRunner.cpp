@@ -19,8 +19,15 @@ namespace cyfold::gpu {
 
 namespace {
 
-// Groupshared footprint of the decode shaders (s_slotToSym + s_symFreqCdf + s_ring + lane tables + err).
-constexpr uint32_t kRequiredSharedMemoryBytes = (1024u + 256u + 4096u + 3u * 32u + 1u) * 4u;
+// Largest groupshared footprint of the decode shaders: the v1 rANS shaders need
+// (1024 + 256 + 4096 + 3 * 32 + 1) * 4 = 21892 B; DecodeFastV2 needs 4 x 512 token records + chunk
+// preload + 1024 pointer-jumping halves + scan / flags / carry = 15536 B. Both fit the 32 KiB minimum.
+constexpr uint32_t kRequiredSharedMemoryBytesV1 = (1024u + 256u + 4096u + 3u * 32u + 1u) * 4u;
+constexpr uint32_t kRequiredSharedMemoryBytesV2 =
+    ((4u * 512u + 1u) + (128u + 2u) + (256u + 2u) + (384u + 2u) + 32u + 1u + 2u + 1024u + 2u) * 4u;
+constexpr uint32_t kRequiredSharedMemoryBytes =
+    kRequiredSharedMemoryBytesV1 > kRequiredSharedMemoryBytesV2 ? kRequiredSharedMemoryBytesV1
+                                                                : kRequiredSharedMemoryBytesV2;
 constexpr uint64_t kDefaultScratchBytesPerDispatch = 256ULL * 1024ULL * 1024ULL;
 
 struct BufferAlloc {
@@ -115,6 +122,7 @@ struct VulkanRunner::Impl {
 
     GpuPlanOptions planOptions{};
     uint64_t fenceTimeoutNs = 30'000'000'000ULL;
+    uint32_t benchmarkRepeats = 1u;
 
     bool initialized = false;
     bool validationActive = false;
@@ -553,8 +561,8 @@ Status VulkanRunner::initialize(const VulkanRunnerConfig& config) {
         return Status::error(ErrorCode::GpuError, "GPU lacks compute subgroup vote/ballot/shuffle operations");
     }
     const VkPhysicalDeviceLimits& lim = impl_->deviceProps.limits;
-    if (lim.maxComputeSharedMemorySize < kRequiredSharedMemoryBytes || lim.maxComputeWorkGroupSize[0] < 32u ||
-        lim.maxComputeWorkGroupInvocations < 32u || lim.maxPushConstantsSize < sizeof(gpu::DispatchDesc)) {
+    if (lim.maxComputeSharedMemorySize < kRequiredSharedMemoryBytes || lim.maxComputeWorkGroupSize[0] < 128u ||
+        lim.maxComputeWorkGroupInvocations < 128u || lim.maxPushConstantsSize < sizeof(gpu::DispatchDesc)) {
         shutdown();
         return Status::error(ErrorCode::GpuError, "GPU compute limits too small for the CyFold decode shaders");
     }
@@ -586,6 +594,7 @@ Status VulkanRunner::initialize(const VulkanRunnerConfig& config) {
     impl_->planOptions.maxGroupsPerDispatch = std::max(1u, groupCap);
     impl_->planOptions.maxScratchBytesPerDispatch = scratchCap;
     impl_->fenceTimeoutNs = config.fenceTimeoutNs != 0u ? config.fenceTimeoutNs : 30'000'000'000ULL;
+    impl_->benchmarkRepeats = std::clamp<uint32_t>(config.benchmarkRepeats, 1u, 4096u);
 
     const float queuePriority = 1.0f;
     VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -707,6 +716,7 @@ Status VulkanRunner::initialize(const VulkanRunnerConfig& config) {
         {GpuDecodeShader::DecodeRans32, "DecodeRans32.cs.spv", "csDecodeRans32"},
         {GpuDecodeShader::DecodeStructured, "DecodeStructured.cs.spv", "csDecodeStructured"},
         {GpuDecodeShader::DecodeTexture, "DecodeTexture.cs.spv", "csDecodeTexture"},
+        {GpuDecodeShader::DecodeFastV2, "DecodeFastV2.cs.spv", "csDecodeFastV2"},
     };
 
     for (const auto& s : specs) {
@@ -978,26 +988,36 @@ Status VulkanRunner::decompressFrame(
     }
     VkPipeline boundPipe = VK_NULL_HANDLE;
     bool scratchInUse = false;
-    for (const GpuDispatch& d : plan.dispatches) {
-        // All scratch-using dispatches reuse the same scratch slots: serialise them (WAR/WAW).
-        // Other dispatches touch disjoint gOutput words / error flags and only read gCompressed.
-        if (d.usesScratch && scratchInUse) {
+    for (uint32_t rep = 0u; rep < impl_->benchmarkRepeats; ++rep) {
+        if (rep > 0u) {
+            // Benchmark repetitions rewrite the same output / scratch / error words: serialise them.
             memoryBarrier(
                 cmd,
                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+            scratchInUse = false;
         }
-        scratchInUse = scratchInUse || d.usesScratch;
+        for (const GpuDispatch& d : plan.dispatches) {
+            // All scratch-using dispatches reuse the same scratch slots: serialise them (WAR/WAW).
+            // Other dispatches touch disjoint gOutput words / error flags and only read gCompressed.
+            if (d.usesScratch && scratchInUse) {
+                memoryBarrier(
+                    cmd,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+            }
+            scratchInUse = scratchInUse || d.usesScratch;
 
-        VkPipeline pipe = impl_->pipelines[static_cast<size_t>(d.shader)];
-        if (pipe != boundPipe) {
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
-            boundPipe = pipe;
+            VkPipeline pipe = impl_->pipelines[static_cast<size_t>(d.shader)];
+            if (pipe != boundPipe) {
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+                boundPipe = pipe;
+            }
+            vkCmdPushConstants(
+                cmd, impl_->pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
+                0u, sizeof(gpu::DispatchDesc), &d.pushConstants);
+            vkCmdDispatch(cmd, d.groupCountX, d.groupCountY, d.groupCountZ);
         }
-        vkCmdPushConstants(
-            cmd, impl_->pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT,
-            0u, sizeof(gpu::DispatchDesc), &d.pushConstants);
-        vkCmdDispatch(cmd, d.groupCountX, d.groupCountY, d.groupCountZ);
     }
     if (useTimestamps) {
         vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, impl_->queryPool, 1u);
@@ -1075,7 +1095,8 @@ Status VulkanRunner::decompressFrame(
         impl_->noteResult(qRes);
         if (qRes == VK_SUCCESS && timestamps[1] > timestamps[0]) {
             const double ns = static_cast<double>(timestamps[1] - timestamps[0]) *
-                              static_cast<double>(impl_->deviceProps.limits.timestampPeriod);
+                              static_cast<double>(impl_->deviceProps.limits.timestampPeriod) /
+                              static_cast<double>(impl_->benchmarkRepeats);
             outStats->gpuKernelMs = ns * 1e-6;
             const double sec = ns * 1e-9;
             outStats->gpuThroughputGBps =

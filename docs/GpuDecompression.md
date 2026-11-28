@@ -6,6 +6,11 @@ CyFold decodes `.cyfold` frames directly in VRAM using 4 Slang compute shaders (
 - `shaders/cyfold/DecodeStructured.slang` (`csDecodeStructured`)
 - `shaders/cyfold/DecodeTexture.slang` (`csDecodeTexture`)
 
+Format v2 frames (see [FormatV2.md](FormatV2.md)) use a fifth shader, `shaders/cyfold/DecodeFastV2.slang`
+(`csDecodeFastV2`, `[numthreads(128, 1, 1)]`, 15.5 KiB groupshared, no scratch), which decodes each
+block with all 128 threads; the dispatch plan routes every block of a v2 frame to it. The v1 shaders
+reject frames whose version byte is not 1 (error code 16).
+
 ## Unified Vulkan Descriptor Set Layout (Set 0)
 All 4 shaders share the exact same pipeline layout:
 - **Binding 0** (`STORAGE_BUFFER`, read-only): `ByteAddressBuffer gCompressed` — raw `.cyfold` frame bytes.

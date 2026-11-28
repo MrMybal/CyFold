@@ -106,12 +106,30 @@ inline constexpr uint32_t kMaxBlockSize = 65536u;
            blockSize == kDefaultBlockSize;
 }
 
+// Format v2 (docs/FormatV2.md) additionally allows 128 KiB and 256 KiB blocks.
+inline constexpr uint32_t kFormatV2BlockSize128K = 131072u;
+inline constexpr uint32_t kFormatV2MaxBlockSize = 262144u;
+
+[[nodiscard]] constexpr bool isValidBlockSizeForVersion(uint32_t blockSize, uint32_t formatVersion) noexcept {
+    if (formatVersion == 1u) {
+        return isValidBlockSize(blockSize);
+    }
+    if (formatVersion == 2u) {
+        return isValidBlockSize(blockSize) || blockSize == kFormatV2BlockSize128K ||
+               blockSize == kFormatV2MaxBlockSize;
+    }
+    return false;
+}
+
 class IJobSystem;
 
 struct CompressOptions {
     Profile profile = Profile::Fast;
     uint8_t level = 5; // 1..9
-    uint32_t blockSize = kDefaultBlockSize; // 16384, 32768, or 65536
+    uint32_t blockSize = kDefaultBlockSize; // 16384, 32768, or 65536 (format v2: also 131072, 262144)
+    // .cyfold container version to write. 1 = every profile (default). 2 = prototype: Profile::Fast only,
+    // FastV2 payloads decodable in parallel inside a block on the GPU, blocks up to 256 KiB.
+    uint8_t formatVersion = 1;
     bool writeFrameChecksum = true;
     bool writeBlockChecksums = true;
     bool forceStoredRaw = false;
