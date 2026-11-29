@@ -51,6 +51,11 @@ void bitPackRleEncode(std::span<const uint8_t> src, uint32_t stride, std::vector
     std::span<uint8_t> dst);
 
 // Encodes/decodes a complete Structured block (pre-filters + inner Fast/Balanced codec).
+// Picks the element stride (2, 4 or 8) whose best automatic filter candidate has the smallest
+// estimated compressed size, without running the inner codec (O(n), deterministic). Used by
+// Profile::Auto at levels 2..5, which then encodes a single Structured candidate.
+[[nodiscard]] uint8_t estimateBestStructuredStride(std::span<const uint8_t> input);
+
 [[nodiscard]] Status encodeStructuredBlock(
     std::span<const uint8_t> input,
     const CompressOptions& options,

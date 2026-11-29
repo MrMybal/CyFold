@@ -341,6 +341,46 @@ void testAutoProfileAndMinSavings() {
     }
 }
 
+// Profile::Auto below level 6 must still find the right Structured stride (2 / 4 / 8) through the
+// estimator instead of always trying stride 4.
+void testAutoPicksStructuredStride() {
+    struct Case { uint32_t stride; std::vector<uint8_t> data; };
+    std::vector<Case> cases;
+    {
+        std::vector<uint8_t> v(1u << 20);
+        for (size_t i = 0u; i < v.size() / 2u; ++i) {
+            const uint16_t x = static_cast<uint16_t>(i / 3u + nextRand() % 48u);
+            std::memcpy(&v[i * 2u], &x, 2u);
+        }
+        cases.push_back({2u, std::move(v)});
+    }
+    {
+        std::vector<uint8_t> v(1u << 20);
+        for (size_t i = 0u; i < v.size() / 8u; ++i) {
+            const double x = 6.371e6 + static_cast<double>(i % 4096u) * 0.25 + static_cast<double>(nextRand() % 100u) * 1e-3;
+            std::memcpy(&v[i * 8u], &x, 8u);
+        }
+        cases.push_back({8u, std::move(v)});
+    }
+    for (const auto& c : cases) {
+        cyfold::CompressOptions a{};
+        a.profile = cyfold::Profile::Auto;
+        a.level = 5u;
+        cyfold::CompressOptions st{};
+        st.profile = cyfold::Profile::Structured;
+        st.level = 5u;
+        st.structuredStride = static_cast<uint8_t>(c.stride);
+        auto ca = cyfold::compress(c.data, a);
+        auto cs = cyfold::compress(c.data, st);
+        CHECK(ca.isOk() && cs.isOk());
+        if (!ca.isOk() || !cs.isOk()) continue;
+        // Within 1 % of the hand-picked stride.
+        CHECK(ca.value().size() * 100u <= cs.value().size() * 101u);
+        auto d = cyfold::decompress(ca.value());
+        CHECK(d.isOk() && d.value() == c.data);
+    }
+}
+
 // Alpha of a BC1 texel: index 3 in 3-colour mode (c0 <= c1) is transparent.
 uint8_t bc1Alpha(const uint8_t* blk, uint32_t texel) {
     const uint32_t c0 = static_cast<uint32_t>(blk[0]) | (static_cast<uint32_t>(blk[1]) << 8u);
@@ -426,6 +466,7 @@ int main() {
     testOptimalParserIsLinearOnRuns();
     testStructuredBitPackRleOn64KBlocks();
     testAutoProfileAndMinSavings();
+    testAutoPicksStructuredStride();
     testTextureRdoAlphaAndCoverage();
     testHashAndFastStreamContracts();
 
