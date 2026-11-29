@@ -13,10 +13,11 @@ import CyFoldShared;
 
 [[vk::push_constant]] cyfold::gpu::DispatchDesc gDispatch;
 
+#define CYFOLD_PARALLEL_NEEDS_RANS 1
 #include "ParallelLzEngine.slang"
 
 [shader("compute")]
-[numthreads(128, 1, 1)]
+[numthreads(CYFOLD_PARALLEL_THREADS, 1, 1)]
 void csDecodeParallelBalanced(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadID) {
     uint tid = localId.x;
     uint errCount = 0u;

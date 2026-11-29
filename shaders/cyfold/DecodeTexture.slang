@@ -15,9 +15,10 @@ import CyFoldShared;
 // shader (DecodeParallelTexture.slang): 128 threads, inner Fast / Balanced payloads decoded by the
 // parallel LZ engine, scratch slots sized from the push constants. The inverse filters are identical.
 #if defined(CYFOLD_PARALLEL_LAYOUT)
+#define CYFOLD_PARALLEL_NEEDS_RANS 1
 #include "ParallelLzEngine.slang"
 static const uint kGroupThreads = kThreads;
-#define CYFOLD_GROUP_THREADS 128
+#define CYFOLD_GROUP_THREADS CYFOLD_PARALLEL_THREADS
 #define CYFOLD_FRAME_VERSION 2u
 #else
 static const uint kGroupThreads = 32u;

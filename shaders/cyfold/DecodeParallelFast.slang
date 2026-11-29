@@ -15,7 +15,7 @@ import CyFoldShared;
 #include "ParallelLzEngine.slang"
 
 [shader("compute")]
-[numthreads(128, 1, 1)]
+[numthreads(CYFOLD_PARALLEL_THREADS, 1, 1)]
 void csDecodeParallelFast(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadID) {
     uint tid = localId.x;
     uint errCount = 0u;

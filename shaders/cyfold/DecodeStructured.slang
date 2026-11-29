@@ -15,9 +15,10 @@ import CyFoldShared;
 // shader (DecodeParallelStructured.slang): 128 threads, inner Fast / Balanced payloads decoded by the
 // parallel LZ engine, scratch slots sized from the push constants. The inverse filters are identical.
 #if defined(CYFOLD_PARALLEL_LAYOUT)
+#define CYFOLD_PARALLEL_NEEDS_RANS 1
 #include "ParallelLzEngine.slang"
 static const uint kGroupThreads = kThreads;
-#define CYFOLD_GROUP_THREADS 128
+#define CYFOLD_GROUP_THREADS CYFOLD_PARALLEL_THREADS
 #define CYFOLD_FRAME_VERSION 2u
 #else
 static const uint kGroupThreads = 32u;
@@ -220,6 +221,303 @@ void decodeDeltaZigZagLane0(
     }
 }
 
+#if defined(CYFOLD_PARALLEL_LAYOUT)
+// ---------------------------------------------------------------------------------------------
+// Workgroup-parallel inverse filters of the parallel layout (bit-exact with the CPU decoders
+// bitPackRleDecode / deltaZigZagDecode, and with the lane-0 classic versions above).
+// Their scratch lives in the engine's groupshared pool (free once the inner LZ decode is done).
+// ---------------------------------------------------------------------------------------------
+static const uint kBprWindowWords = 1024u;            // staged control-byte window (4 KiB)
+static const uint kBprBatch = 1024u;                  // groups located per walk / unpack round
+static const uint kBprPoolWindow = 0u;
+static const uint kBprPoolBatch = kBprWindowWords;    // group record: ctrl position | ctrl << 24
+groupshared uint s_bprPos;     // input cursor (position of the next control byte)
+groupshared uint s_bprGroup;   // groups located so far
+groupshared uint s_bprCount;   // groups located in the current batch
+groupshared uint s_bprErr;
+groupshared uint s_bprLastRec; // record of the last located group
+
+// `bw` bits at bit position `bitPos` of the scratch region starting at `base` (4-byte aligned).
+// Only touches words that hold at least one of those bits.
+uint bprBits(uint base, uint bitPos, uint bw) {
+    if (bw == 0u) return 0u;
+    uint wi = bitPos >> 5u;
+    uint sh = bitPos & 31u;
+    uint v = gScratch.Load(base + wi * 4u) >> sh;
+    if (sh + bw > 32u) v |= gScratch.Load(base + wi * 4u + 4u) << (32u - sh);
+    return bw == 32u ? v : (v & ((1u << bw) - 1u));
+}
+
+// Element e (0..31) of the group whose control byte is at srcBase + rec & 0xFFFFFF.
+uint bprElement(uint srcBase, uint rec, uint e, uint stride) {
+    uint start = rec & 0xFFFFFFu;
+    uint ctrl = rec >> 24u;
+    uint data = start + 1u;
+    if (ctrl == 0x80u) {
+        return (stride == 2u) ? cyfold::readU16RW(gScratch, srcBase + data) : cyfold::readU32RW(gScratch, srcBase + data);
+    }
+    // Packed bits start at byte `data`; srcBase is 4-byte aligned.
+    return bprBits(srcBase + (data & ~3u), (data & 3u) * 8u + e * ctrl, ctrl);
+}
+
+// BitPackRle decode gScratch[srcBase .. + srcSize) -> gScratch[dstBase .. + dstSize), stride 2 / 4.
+// Thread 0 locates the groups (each group's size follows from its control byte) from a groupshared
+// window, then the whole workgroup unpacks them, one output word per item. Same rejections as the CPU.
+// Uniform control flow; returns the same status in every thread.
+uint decodeBitPackRleParallel(uint srcBase, uint srcSize, uint stride, uint dstBase, uint dstSize, uint tid) {
+    uint elemCount = dstSize / stride;
+    uint tailBytes = dstSize - elemCount * stride;
+    uint maxBw = stride * 8u;
+    uint groups = (elemCount + 31u) >> 5u;
+    uint perWord = 4u / stride;                 // elements per output word
+    uint wordsPerGroup = 32u / perWord;
+    if (tid == 0u) {
+        s_bprPos = 0u;
+        s_bprGroup = 0u;
+        s_bprErr = 0u;
+        s_bprLastRec = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    uint groupBase = 0u;
+    // Each batch locates >= 1 group or stops with an error, so groups + 1 batches always suffice.
+    for (uint batchGuard = 0u; batchGuard <= groups; ++batchGuard) {
+        if (s_bprErr != 0u || s_bprGroup >= groups) break;
+        if (tid == 0u) s_bprCount = 0u;
+        GroupMemoryBarrierWithGroupSync();
+
+        // ---- Locate up to kBprBatch groups, staging 4 KiB windows of the input as needed.
+        for (uint winGuard = 0u; winGuard <= kBprBatch; ++winGuard) {
+            uint winStart = s_bprPos & ~3u;
+            for (uint i = tid; i < kBprWindowWords; i += kThreads) {
+                uint off = winStart + i * 4u;
+                s_pool[kBprPoolWindow + i] = (off < srcSize) ? gScratch.Load(srcBase + off) : 0u;
+            }
+            GroupMemoryBarrierWithGroupSync();
+            if (tid == 0u) {
+                uint pos = s_bprPos;
+                uint g = s_bprGroup;
+                uint cnt = s_bprCount;
+                uint err = 0u;
+                while (cnt < kBprBatch && g < groups) {
+                    if (pos >= srcSize) { err = 401u; break; }
+                    if (pos - winStart >= kBprWindowWords * 4u) break; // next window
+                    uint rel = pos - winStart;
+                    uint ctrl = (s_pool[kBprPoolWindow + (rel >> 2u)] >> ((rel & 3u) * 8u)) & 0xFFu;
+                    uint groupLen = min(32u, elemCount - g * 32u);
+                    uint size = 0u;
+                    if (ctrl == 0x80u) {
+                        if (stride > srcSize - pos - 1u) { err = 402u; break; }
+                        size = 1u + stride;
+                    } else {
+                        if (ctrl > maxBw) { err = 403u; break; }
+                        uint packed = (groupLen * ctrl + 7u) >> 3u;
+                        if (packed > srcSize - pos - 1u) { err = 404u; break; }
+                        size = 1u + packed;
+                    }
+                    uint rec = pos | (ctrl << 24u); // pos < srcSize <= 2^18 + 4096 < 2^24
+                    s_pool[kBprPoolBatch + cnt] = rec;
+                    s_bprLastRec = rec;
+                    cnt += 1u;
+                    g += 1u;
+                    pos += size;
+                }
+                s_bprPos = pos;
+                s_bprGroup = g;
+                s_bprCount = cnt;
+                s_bprErr = err;
+            }
+            GroupMemoryBarrierWithGroupSync();
+            if (s_bprErr != 0u || s_bprCount >= kBprBatch || s_bprGroup >= groups) break;
+        }
+        uint count = s_bprCount;
+        if (s_bprErr != 0u) break;
+
+        // ---- Unpack: one output word per item (stride 2: two elements, stride 4: one).
+        uint items = count * wordsPerGroup;
+        for (uint item = tid; item < items; item += kThreads) {
+            uint j = item / wordsPerGroup;
+            uint wi = item - j * wordsPerGroup;
+            uint grp = groupBase + j;
+            uint groupLen = min(32u, elemCount - grp * 32u);
+            uint e0 = wi * perWord;
+            if (e0 + perWord > groupLen) continue; // incomplete word: written by the tail fix-up
+            uint rec = s_pool[kBprPoolBatch + j];
+            uint outWord = grp * wordsPerGroup + wi;
+            uint v0 = bprElement(srcBase, rec, e0, stride);
+            if (stride == 2u) {
+                uint v1 = bprElement(srcBase, rec, e0 + 1u, stride);
+                gScratch.Store(dstBase + outWord * 4u, (v0 & 0xFFFFu) | (v1 << 16u));
+            } else {
+                gScratch.Store(dstBase + outWord * 4u, v0);
+            }
+        }
+        groupBase += count;
+        GroupMemoryBarrierWithGroupSync(); // the batch records are rewritten by the next walk
+    }
+
+    // ---- End checks and the last incomplete word (odd final element for stride 2, tail bytes).
+    uint r = s_bprErr;
+    if (tid == 0u && r == 0u) {
+        uint pos = s_bprPos;
+        if (s_bprGroup != groups || pos + tailBytes != srcSize) { // pos <= srcSize
+            r = 405u;
+        } else {
+            uint fullBytes = elemCount * stride;
+            uint firstPartial = (stride == 2u && (elemCount & 1u) != 0u) ? fullBytes - 2u : fullBytes;
+            if (firstPartial < dstSize) {
+                // firstPartial is 4-byte aligned; the bytes of [firstPartial, dstSize) are an odd final
+                // stride-2 element followed by tail bytes copied from the input.
+                uint word = 0u;
+                uint nb = 0u;
+                if (firstPartial != fullBytes) {
+                    word = bprElement(srcBase, s_bprLastRec, (elemCount - 1u) & 31u, stride) & 0xFFFFu;
+                    nb = 2u;
+                }
+                for (uint k = 0u; k < tailBytes; ++k) {
+                    if (nb == 4u) {
+                        gScratch.Store(dstBase + firstPartial, word);
+                        firstPartial += 4u;
+                        word = 0u;
+                        nb = 0u;
+                    }
+                    word |= cyfold::readU8RW(gScratch, srcBase + pos + k) << (nb * 8u);
+                    nb += 1u;
+                }
+                gScratch.Store(dstBase + firstPartial, word);
+            }
+        }
+    }
+    return cyfold::shareLane0Result(tid, r); // also publishes the output words
+}
+
+// Adds two per-thread delta sums with the element width of `stride` (2: u16, 4: u32, 8: u64 as
+// (lo, hi), 16: four independent u32 lanes).
+uint4 deltaAdd(uint4 a, uint4 b, uint stride) {
+    if (stride == 2u) return uint4((a.x + b.x) & 0xFFFFu, 0u, 0u, 0u);
+    if (stride == 4u) return uint4(a.x + b.x, 0u, 0u, 0u);
+    if (stride == 8u) {
+        uint lo = a.x + b.x;
+        uint carry = lo < a.x ? 1u : 0u;
+        return uint4(lo, a.y + b.y + carry, 0u, 0u);
+    }
+    return a + b;
+}
+
+// ZigZag-decoded delta of element e of gScratch[srcBase..).
+uint4 deltaOf(uint srcBase, uint e, uint stride) {
+    if (stride == 2u) {
+        uint z = cyfold::readU16RW(gScratch, srcBase + e * 2u);
+        return uint4(((z >> 1u) ^ ((z & 1u) != 0u ? 0xFFFFu : 0u)) & 0xFFFFu, 0u, 0u, 0u);
+    }
+    if (stride == 4u) {
+        uint z = gScratch.Load(srcBase + e * 4u);
+        return uint4((z >> 1u) ^ ((z & 1u) != 0u ? 0xFFFFFFFFu : 0u), 0u, 0u, 0u);
+    }
+    if (stride == 8u) {
+        uint zLo = gScratch.Load(srcBase + e * 8u);
+        uint zHi = gScratch.Load(srcBase + e * 8u + 4u);
+        uint mask = ((zLo & 1u) != 0u) ? 0xFFFFFFFFu : 0u;
+        return uint4(((zLo >> 1u) | (zHi << 31u)) ^ mask, (zHi >> 1u) ^ mask, 0u, 0u);
+    }
+    uint4 z = uint4(gScratch.Load(srcBase + e * 16u), gScratch.Load(srcBase + e * 16u + 4u),
+                    gScratch.Load(srcBase + e * 16u + 8u), gScratch.Load(srcBase + e * 16u + 12u));
+    uint4 m = uint4((z.x & 1u) != 0u ? 0xFFFFFFFFu : 0u, (z.y & 1u) != 0u ? 0xFFFFFFFFu : 0u,
+                    (z.z & 1u) != 0u ? 0xFFFFFFFFu : 0u, (z.w & 1u) != 0u ? 0xFFFFFFFFu : 0u);
+    return (z >> 1u) ^ m;
+}
+
+void deltaStore(uint dstBase, uint e, uint4 acc, uint stride) {
+    if (stride == 4u) {
+        gOutput.Store(dstBase + e * 4u, acc.x);
+    } else if (stride == 8u) {
+        gOutput.Store(dstBase + e * 8u, acc.x);
+        gOutput.Store(dstBase + e * 8u + 4u, acc.y);
+    } else if (stride == 16u) {
+        gOutput.Store(dstBase + e * 16u, acc.x);
+        gOutput.Store(dstBase + e * 16u + 4u, acc.y);
+        gOutput.Store(dstBase + e * 16u + 8u, acc.z);
+        gOutput.Store(dstBase + e * 16u + 12u, acc.w);
+    }
+}
+
+// DeltaZigZag decode gScratch[srcBase .. + byteSize) -> gOutput[dstBase ..): a prefix sum per element
+// lane. Each thread sums a contiguous range of elements, a workgroup scan gives every range its start
+// value (with 64-bit carry for stride 8), and each thread rewrites its range. Uniform control flow.
+void decodeDeltaZigZagParallel(uint srcBase, uint dstBase, uint byteSize, uint stride, uint tid) {
+    uint count = byteSize / stride;
+    uint aligned = count * stride;
+    uint per = (stride == 2u) ? 2u : 1u;           // elements per unit (stride 2: one output word)
+    uint units = count / per;
+    uint unitsPerThread = (units + kThreads - 1u) / kThreads;
+    uint u0 = min(units, tid * unitsPerThread);
+    uint u1 = min(units, u0 + unitsPerThread);
+
+    uint4 sum = uint4(0u, 0u, 0u, 0u);
+    for (uint u = u0; u < u1; ++u) {
+        for (uint k = 0u; k < per; ++k) sum = deltaAdd(sum, deltaOf(srcBase, u * per + k, stride), stride);
+    }
+
+    // Inclusive Hillis-Steele scan of the per-thread sums (pool: 4 words per thread).
+    for (uint c = 0u; c < 4u; ++c) s_pool[tid * 4u + c] = sum[c];
+    GroupMemoryBarrierWithGroupSync();
+    uint4 incl = sum;
+    for (uint d = 1u; d < kThreads; d <<= 1u) {
+        uint4 o = uint4(0u, 0u, 0u, 0u);
+        if (tid >= d) {
+            uint b = (tid - d) * 4u;
+            o = uint4(s_pool[b], s_pool[b + 1u], s_pool[b + 2u], s_pool[b + 3u]);
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (tid >= d) incl = deltaAdd(o, incl, stride);
+        for (uint c = 0u; c < 4u; ++c) s_pool[tid * 4u + c] = incl[c];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    uint4 acc = uint4(0u, 0u, 0u, 0u);
+    if (tid > 0u) {
+        uint b = (tid - 1u) * 4u;
+        acc = uint4(s_pool[b], s_pool[b + 1u], s_pool[b + 2u], s_pool[b + 3u]);
+    }
+    uint lb = (kThreads - 1u) * 4u;
+    uint4 total = uint4(s_pool[lb], s_pool[lb + 1u], s_pool[lb + 2u], s_pool[lb + 3u]);
+
+    for (uint u = u0; u < u1; ++u) {
+        if (stride == 2u) {
+            uint4 a0 = deltaAdd(acc, deltaOf(srcBase, u * 2u, stride), stride);
+            acc = deltaAdd(a0, deltaOf(srcBase, u * 2u + 1u, stride), stride);
+            gOutput.Store(dstBase + u * 4u, a0.x | (acc.x << 16u));
+        } else {
+            acc = deltaAdd(acc, deltaOf(srcBase, u, stride), stride);
+            deltaStore(dstBase, u, acc, stride);
+        }
+    }
+
+    // Last incomplete word(s): odd final stride-2 element, then tail bytes copied verbatim.
+    if (tid == 0u) {
+        uint firstPartial = (stride == 2u && (count & 1u) != 0u) ? aligned - 2u : aligned;
+        if (firstPartial < byteSize) {
+            uint word = 0u;
+            uint b = 0u;
+            if (firstPartial != aligned) {
+                word = deltaAdd(total, deltaOf(srcBase, count - 1u, stride), stride).x & 0xFFFFu;
+                b = 2u;
+            }
+            for (uint p = aligned; p < byteSize; ++p) {
+                if (b == 4u) {
+                    gOutput.Store(dstBase + firstPartial, word);
+                    firstPartial += 4u;
+                    word = 0u;
+                    b = 0u;
+                }
+                word |= cyfold::readU8RW(gScratch, srcBase + p) << (b * 8u);
+                b += 1u;
+            }
+            gOutput.Store(dstBase + firstPartial, word);
+        }
+    }
+}
+#endif
+
 [shader("compute")]
 [numthreads(CYFOLD_GROUP_THREADS, 1, 1)]
 #if defined(CYFOLD_PARALLEL_LAYOUT)
@@ -351,11 +649,15 @@ void csDecodeStructured(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThre
 
     // Inverse Step B: BitPackRle (only applied for stride 2 / 4, as on the CPU)
     if ((filterMask & cyfold::gpu::kStructuredFilterBitPackRle) != 0u && (stride == 2u || stride == 4u)) {
+#if defined(CYFOLD_PARALLEL_LAYOUT)
+        err = decodeBitPackRleParallel(curOff, curSize, stride, altOff, outSize, tid);
+#else
         uint r = 0u;
         if (tid == 0u) {
             r = decodeBitPackRleLane0(gScratch, curOff, curSize, stride, gScratch, altOff, outSize);
         }
         err = cyfold::shareLane0Result(tid, r);
+#endif
         if (err != 0u) {
             if (tid == 0u) gErrorFlags[blockIdx] = err;
             return;
@@ -371,9 +673,13 @@ void csDecodeStructured(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThre
 
     // Inverse Step C: DeltaZigZag -> directly into gOutput
     if ((filterMask & cyfold::gpu::kStructuredFilterDeltaZigZag) != 0u) {
+#if defined(CYFOLD_PARALLEL_LAYOUT)
+        decodeDeltaZigZagParallel(curOff, dstBase, outSize, stride, tid);
+#else
         if (tid == 0u) {
             decodeDeltaZigZagLane0(gScratch, curOff, gOutput, dstBase, outSize, stride);
         }
+#endif
     } else {
         copyStageToOutput(curOff, dstBase, outSize, tid);
     }

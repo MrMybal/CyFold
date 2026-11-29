@@ -28,6 +28,10 @@ struct VulkanRunnerConfig {
     // repetition. Keeps the GPU busy long enough to leave its low-power clock states, which otherwise
     // skew the timing of short isolated submissions by 2-3x. Clamped to [1, 4096].
     uint32_t benchmarkRepeats = 1u;
+    // Workgroup size of the parallel-layout shaders: 0 = automatic (256 when the device allows it and
+    // the 256-thread SPIR-V is present, else 128), 128 or 256 to force one (256 fails initialisation
+    // when unsupported).
+    uint32_t parallelWorkgroupSize = 0u;
 };
 
 struct GpuDecodeStats {
@@ -57,6 +61,8 @@ public:
     [[nodiscard]] uint32_t validationErrorCount() const noexcept;
     [[nodiscard]] std::string deviceName() const;
     [[nodiscard]] std::vector<std::string> validationMessages() const;
+    // Workgroup size used for the parallel-layout shaders (128 or 256; 0 before initialisation).
+    [[nodiscard]] uint32_t parallelWorkgroupSize() const noexcept;
 
     // Decompresses a .cyfold frame directly on GPU (VRAM) and reads back the exact output bytes.
     // Honours DecodeLimits (including block / frame XXH64 verification, done on the host after

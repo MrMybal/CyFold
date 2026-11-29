@@ -73,6 +73,10 @@ Result<GpuDispatchPlan> buildGpuDispatchPlanFromInfo(
     }
 
     const uint32_t maxGroups = std::max(1u, options.maxGroupsPerDispatch);
+    if (options.parallelWorkgroupSize != kGpuParallelWorkgroupSize &&
+        options.parallelWorkgroupSize != kGpuParallelWorkgroupSizeLarge) {
+        return Status::error(ErrorCode::InvalidArgument, "GpuPlanOptions::parallelWorkgroupSize must be 128 or 256");
+    }
     if (!isValidBlockSizeForLayout(info.blockSize, info.layout)) {
         return Status::error(ErrorCode::CorruptedHeader, "Invalid blockSize for the frame layout");
     }
@@ -118,6 +122,7 @@ Result<GpuDispatchPlan> buildGpuDispatchPlanFromInfo(
             GpuDispatch d{};
             d.shader = shader;
             d.usesScratch = usesScratch;
+            d.workgroupSize = gpuDecodeShaderIsParallel(shader) ? options.parallelWorkgroupSize : 32u;
             d.groupCountX = groups;
             d.groupCountY = 1u;
             d.groupCountZ = 1u;

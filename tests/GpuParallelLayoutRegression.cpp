@@ -340,21 +340,55 @@ void planTests() {
     std::cout << "[PARALLEL PLAN OK]\n";
 }
 
-} // namespace
-
-int main() {
-    cyfold::gpu::VulkanRunner runner;
-    cyfold::gpu::VulkanRunnerConfig cfg{};
-    cfg.shaderSpvDir = CYFOLD_SHADER_BINARY_DIR;
-    cfg.enableValidation = true;
-    cfg.requireValidation = false;
-    auto initSt = runner.initialize(cfg);
-    CHECK(initSt.isOk());
-    if (!initSt.isOk()) {
-        std::cerr << "[FAIL] VulkanRunner::initialize failed: " << initSt.toString() << "\n";
-        return 1;
+// Structured blocks with explicit filter masks, every stride, odd element counts and tail bytes:
+// exercises the parallel BitPackRle / DeltaZigZag / ByteUnshuffle inverse filters.
+void filterCases(cyfold::gpu::VulkanRunner& runner, int fuzzIterations) {
+    const auto u16 = makeU16Narrow(200000u);
+    const auto floats = makeFloatSoa(300000u);
+    struct MaskCase {
+        const char* name;
+        uint8_t mask;
+    };
+    const MaskCase masks[] = {
+        {"delta", static_cast<uint8_t>(cyfold::StructuredFilter::DeltaZigZag)},
+        {"bitpack", static_cast<uint8_t>(cyfold::StructuredFilter::BitPackRle)},
+        {"delta+bitpack", cyfold::StructuredFilter::DeltaZigZag | cyfold::StructuredFilter::BitPackRle},
+        {"delta+shuffle", cyfold::StructuredFilter::DeltaZigZag | cyfold::StructuredFilter::ByteShuffle},
+        {"all", static_cast<uint8_t>(0x07u)},
+    };
+    for (uint8_t stride : {uint8_t{2u}, uint8_t{4u}, uint8_t{8u}, uint8_t{16u}}) {
+        for (const MaskCase& m : masks) {
+            for (uint32_t bs : {16384u, 65536u, 262144u}) {
+                for (size_t extra : {size_t{0u}, size_t{1u}, size_t{3u}, size_t{stride} + 1u, size_t{2u * stride} - 1u}) {
+                    const auto& base = stride == 2u ? u16 : floats;
+                    std::vector<uint8_t> data(base.begin(), base.begin() + static_cast<std::ptrdiff_t>(
+                                                                std::min(base.size(), size_t{150002u} + extra)));
+                    auto o = par(cyfold::Profile::Structured, bs, 5u);
+                    o.structuredStride = stride;
+                    o.structuredFilterMask = m.mask;
+                    verify(runner, "Structured s" + std::to_string(stride) + " " + m.name + " bs=" + std::to_string(bs) +
+                                       " n=" + std::to_string(data.size()),
+                           data, o);
+                }
+            }
+        }
     }
-    std::cout << "[INFO] Vulkan GPU: " << runner.deviceName() << "\n";
+    for (uint8_t stride : {uint8_t{2u}, uint8_t{4u}}) {
+        auto o = par(cyfold::Profile::Structured, 65536u, 5u);
+        o.structuredStride = stride;
+        o.structuredFilterMask = cyfold::StructuredFilter::DeltaZigZag | cyfold::StructuredFilter::BitPackRle;
+        fuzzParity(runner, "Structured delta+bitpack s" + std::to_string(stride), stride == 2u ? u16 : floats, o,
+                   fuzzIterations);
+    }
+    for (uint8_t stride : {uint8_t{8u}, uint8_t{16u}}) {
+        auto o = par(cyfold::Profile::Structured, 131072u, 1u);
+        o.structuredStride = stride;
+        o.structuredFilterMask = cyfold::StructuredFilter::DeltaZigZag | cyfold::StructuredFilter::ByteShuffle;
+        fuzzParity(runner, "Structured delta+shuffle s" + std::to_string(stride), floats, o, fuzzIterations / 2);
+    }
+}
+
+void runSuite(cyfold::gpu::VulkanRunner& runner, int fuzzScale) {
 
     const auto text = makeText(1000000u + 77u);
     const auto periodic = makePeriodic(600000u);
@@ -423,32 +457,33 @@ int main() {
         }
     }
 
-    fuzzParity(runner, "Fast text/64K", text, par(cyfold::Profile::Fast, 65536u, 5u), 400);
-    fuzzParity(runner, "Fast periodic/256K", periodic, par(cyfold::Profile::Fast, 262144u, 5u), 300);
-    fuzzParity(runner, "Fast records24/64K", records, par(cyfold::Profile::Fast, 65536u, 5u), 200);
-    fuzzParity(runner, "Balanced text/64K L1", text, par(cyfold::Profile::Balanced, 65536u, 1u), 300);
-    fuzzParity(runner, "Balanced text/64K L5", text, par(cyfold::Profile::Balanced, 65536u, 5u), 400);
-    fuzzParity(runner, "Balanced records24/256K L9", records, par(cyfold::Profile::Balanced, 262144u, 9u), 300);
-    fuzzParity(runner, "Balanced longRuns/256K L5", longRuns, par(cyfold::Profile::Balanced, 262144u, 5u), 300);
+    fuzzParity(runner, "Fast text/64K", text, par(cyfold::Profile::Fast, 65536u, 5u), 400 * fuzzScale / 4);
+    fuzzParity(runner, "Fast periodic/256K", periodic, par(cyfold::Profile::Fast, 262144u, 5u), 300 * fuzzScale / 4);
+    fuzzParity(runner, "Fast records24/64K", records, par(cyfold::Profile::Fast, 65536u, 5u), 200 * fuzzScale / 4);
+    fuzzParity(runner, "Balanced text/64K L1", text, par(cyfold::Profile::Balanced, 65536u, 1u), 300 * fuzzScale / 4);
+    fuzzParity(runner, "Balanced text/64K L5", text, par(cyfold::Profile::Balanced, 65536u, 5u), 400 * fuzzScale / 4);
+    fuzzParity(runner, "Balanced records24/256K L9", records, par(cyfold::Profile::Balanced, 262144u, 9u), 300 * fuzzScale / 4);
+    fuzzParity(runner, "Balanced longRuns/256K L5", longRuns, par(cyfold::Profile::Balanced, 262144u, 5u), 300 * fuzzScale / 4);
     {
         auto o = par(cyfold::Profile::Structured, 131072u, 5u);
-        fuzzParity(runner, "Structured floats/128K L5", floats, o, 300);
+        fuzzParity(runner, "Structured floats/128K L5", floats, o, 300 * fuzzScale / 4);
         o.level = 1u;
-        fuzzParity(runner, "Structured floats/128K L1", floats, o, 300);
+        fuzzParity(runner, "Structured floats/128K L1", floats, o, 300 * fuzzScale / 4);
         o.structuredStride = 2u;
         o.level = 5u;
-        fuzzParity(runner, "Structured u16 s2/128K", u16, o, 300);
+        fuzzParity(runner, "Structured u16 s2/128K", u16, o, 300 * fuzzScale / 4);
     }
     {
         auto o = par(cyfold::Profile::Texture, 65536u, 5u);
         o.textureFormat = cyfold::TextureFormat::BC7;
-        fuzzParity(runner, "Texture BC7/64K L5", bc7, o, 300);
+        fuzzParity(runner, "Texture BC7/64K L5", bc7, o, 300 * fuzzScale / 4);
         o.textureFormat = cyfold::TextureFormat::BC1;
         o.level = 1u;
-        fuzzParity(runner, "Texture BC1/64K L1", bc1, o, 300);
+        fuzzParity(runner, "Texture BC1/64K L1", bc1, o, 300 * fuzzScale / 4);
     }
-    fuzzParity(runner, "Auto text/256K", text, par(cyfold::Profile::Auto, 262144u, 5u), 300);
+    fuzzParity(runner, "Auto text/256K", text, par(cyfold::Profile::Auto, 262144u, 5u), 300 * fuzzScale / 4);
 
+    filterCases(runner, 100 * fuzzScale);
     craftedRejects(runner);
     planTests();
 
@@ -462,11 +497,50 @@ int main() {
         CHECK(stats.shader == cyfold::GpuDecodeShader::DecodeFast);
     }
 
-    CHECK(!runner.deviceLost());
-    const uint32_t valErrs = runner.validationErrorCount();
-    for (const auto& m : runner.validationMessages()) std::cerr << "  [VK VALIDATION] " << m << "\n";
-    CHECK(valErrs == 0u);
-    runner.shutdown();
+}
+
+} // namespace
+
+int main() {
+    // Every suite runs on both workgroup sizes of the parallel shaders (256 only where supported).
+    for (uint32_t wg : {cyfold::kGpuParallelWorkgroupSize, cyfold::kGpuParallelWorkgroupSizeLarge}) {
+        cyfold::gpu::VulkanRunner runner;
+        cyfold::gpu::VulkanRunnerConfig cfg{};
+        cfg.shaderSpvDir = CYFOLD_SHADER_BINARY_DIR;
+        cfg.enableValidation = true;
+        cfg.requireValidation = false;
+        cfg.parallelWorkgroupSize = wg;
+        auto initSt = runner.initialize(cfg);
+        if (!initSt.isOk() && wg == cyfold::kGpuParallelWorkgroupSizeLarge) {
+            std::cout << "[INFO] 256-thread parallel shaders unavailable: " << initSt.toString() << "\n";
+            continue;
+        }
+        CHECK(initSt.isOk());
+        if (!initSt.isOk()) {
+            std::cerr << "[FAIL] VulkanRunner::initialize failed: " << initSt.toString() << "\n";
+            return 1;
+        }
+        CHECK(runner.parallelWorkgroupSize() == wg);
+        std::cout << "[INFO] Vulkan GPU: " << runner.deviceName() << " | parallel workgroup = "
+                  << runner.parallelWorkgroupSize() << " threads\n";
+        runSuite(runner, wg == cyfold::kGpuParallelWorkgroupSize ? 4 : 2);
+
+        CHECK(!runner.deviceLost());
+        const uint32_t valErrs = runner.validationErrorCount();
+        for (const auto& m : runner.validationMessages()) std::cerr << "  [VK VALIDATION] " << m << "\n";
+        CHECK(valErrs == 0u);
+        runner.shutdown();
+    }
+    {
+        // Automatic choice: 256 where the device allows it.
+        cyfold::gpu::VulkanRunner runner;
+        cyfold::gpu::VulkanRunnerConfig cfg{};
+        cfg.shaderSpvDir = CYFOLD_SHADER_BINARY_DIR;
+        cfg.enableValidation = false;
+        CHECK(runner.initialize(cfg).isOk());
+        std::cout << "[INFO] automatic parallel workgroup size: " << runner.parallelWorkgroupSize() << "\n";
+        CHECK(runner.parallelWorkgroupSize() == 128u || runner.parallelWorkgroupSize() == 256u);
+    }
 
     if (gFailures != 0) {
         std::cerr << "[SUMMARY] GpuParallelLayoutRegression FAILED with " << gFailures << " error(s).\n";

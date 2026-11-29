@@ -201,9 +201,23 @@ if(CYFOLD_HAS_SLANGC AND (CYFOLD_BUILD_GPU_TESTS OR CYFOLD_BUILD_MEASUREMENTS OR
         DEPENDS ${_cyfold_parallel_deps} "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyfold/DecodeTexture.slang"
     )
 
+    # 256-thread variants of the parallel-layout shaders (picked at run time when the device allows).
+    set(_spv_parallel_256)
+    foreach(_name ParallelFast ParallelBalanced ParallelStructured ParallelTexture)
+        set(_out "${_cyfold_shader_out_dir}/Decode${_name}256.cs.spv")
+        cyfold_compile_slang_shader(
+            SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyfold/Decode${_name}.slang"
+            ENTRY csDecode${_name} STAGE compute OUTPUT "${_out}"
+            INCLUDE_DIRS ${_cyfold_shader_includes} DEFINES CYFOLD_PARALLEL_THREADS=256
+            DEPENDS ${_cyfold_parallel_deps} "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyfold/DecodeStructured.slang"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyfold/DecodeTexture.slang"
+        )
+        list(APPEND _spv_parallel_256 "${_out}")
+    endforeach()
+
     add_custom_target(cyfold_compiled_shaders ALL
         DEPENDS "${_spv_fast}" "${_spv_rans}" "${_spv_struct}" "${_spv_tex}" "${_spv_parallel_fast}"
-                "${_spv_parallel_balanced}" "${_spv_parallel_struct}" "${_spv_parallel_tex}"
+                "${_spv_parallel_balanced}" "${_spv_parallel_struct}" "${_spv_parallel_tex}" ${_spv_parallel_256}
     )
 elseif(CYFOLD_PREBUILT_SHADER_DIR AND (CYFOLD_BUILD_GPU_TESTS OR CYFOLD_BUILD_MEASUREMENTS OR CYFOLD_BUILD_CLI))
     # SPIR-V is target independent: reuse shaders compiled by slangc elsewhere.

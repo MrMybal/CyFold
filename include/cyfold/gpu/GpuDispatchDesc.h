@@ -70,8 +70,28 @@ inline constexpr uint32_t kGpuDecodeShaderCount = 8u;
     return "";
 }
 
-// Compiled SPIR-V file name of a shader (<file stem>.cs.spv).
-[[nodiscard]] constexpr std::string_view gpuDecodeShaderSpvFile(GpuDecodeShader shader) noexcept {
+[[nodiscard]] constexpr bool gpuDecodeShaderIsParallel(GpuDecodeShader shader) noexcept {
+    return shader == GpuDecodeShader::DecodeParallelFast || shader == GpuDecodeShader::DecodeParallelBalanced ||
+           shader == GpuDecodeShader::DecodeParallelStructured || shader == GpuDecodeShader::DecodeParallelTexture;
+}
+
+// Workgroup sizes of the DecodeParallel* shaders (each is compiled for both).
+inline constexpr uint32_t kGpuParallelWorkgroupSize = 128u;      // Vulkan 1.3 minimum, always available
+inline constexpr uint32_t kGpuParallelWorkgroupSizeLarge = 256u; // halves the resolve steps of a block
+
+// Compiled SPIR-V file name of a shader (<file stem>.cs.spv; parallel shaders compiled for 256 threads
+// are <file stem>256.cs.spv).
+[[nodiscard]] constexpr std::string_view gpuDecodeShaderSpvFile(
+    GpuDecodeShader shader, uint32_t workgroupSize = kGpuParallelWorkgroupSize) noexcept {
+    if (workgroupSize == kGpuParallelWorkgroupSizeLarge) {
+        switch (shader) {
+            case GpuDecodeShader::DecodeParallelFast: return "DecodeParallelFast256.cs.spv";
+            case GpuDecodeShader::DecodeParallelBalanced: return "DecodeParallelBalanced256.cs.spv";
+            case GpuDecodeShader::DecodeParallelStructured: return "DecodeParallelStructured256.cs.spv";
+            case GpuDecodeShader::DecodeParallelTexture: return "DecodeParallelTexture256.cs.spv";
+            default: break;
+        }
+    }
     switch (shader) {
         case GpuDecodeShader::DecodeFast: return "DecodeFast.cs.spv";
         case GpuDecodeShader::DecodeRans32: return "DecodeRans32.cs.spv";
@@ -141,6 +161,10 @@ inline constexpr uint64_t kGpuDefaultMaxScratchBytesPerDispatch = 1ULL << 27u; /
 struct GpuPlanOptions {
     uint32_t maxGroupsPerDispatch = kGpuDefaultMaxGroupsPerDispatch;            // <= maxComputeWorkGroupCount[0]
     uint64_t maxScratchBytesPerDispatch = kGpuDefaultMaxScratchBytesPerDispatch; // <= maxStorageBufferRange
+    // Workgroup size of the DecodeParallel* shaders: 128 (always valid) or 256 (needs
+    // maxComputeWorkGroupInvocations >= 256 and maxComputeWorkGroupSize[0] >= 256; VulkanRunner picks it
+    // automatically on such devices). Classic shaders always run 32 threads.
+    uint32_t parallelWorkgroupSize = kGpuParallelWorkgroupSize;
 };
 
 // One vkCmdDispatch: workgroup g handles block (pushConstants.firstBlockIndex + g) if `shader` owns
@@ -154,6 +178,7 @@ struct GpuDispatch {
     GpuDecodeShader shader = GpuDecodeShader::DecodeFast;
     bool usesScratch = false;
     uint8_t padding_[2]{};
+    uint32_t workgroupSize = 32u; // threads per workgroup of `shader` (selects its SPIR-V variant)
 };
 
 // Backend-agnostic GPU decompression dispatch plan consumable directly by Cyveyl or any Vulkan 1.3 RHI.

@@ -1,7 +1,7 @@
 // CyFold parallel-layout LZ engine (docs/ParallelLayout.md), textually included by the parallel decode
 // shaders after they declare gCompressed / gOutput / gScratch (and `import CyFoldShared;`).
 //
-// One workgroup of kThreads (128 = 4 x 32-lane warps) decodes one block. LZ blocks are processed in
+// One workgroup of kThreads (128 or 256 = 4 or 8 x 32-lane warps) decodes one block. LZ blocks are processed in
 // chunks of up to kTokensPerChunk tokens (Fast tokens or Balanced sequences):
 //   Preload         : the chunk's per-token bytes are copied to groupshared with one round of
 //                     independent loads.
@@ -24,39 +24,59 @@
 // arithmetic before use; all loops are bounded; every barrier is reached in workgroup-uniform control
 // flow; reads stay inside the validated payload / scratch slot, writes inside the destination block.
 
-static const uint kThreads = 128u;          // numthreads of every parallel shader (Vulkan minimum)
+// Workgroup size: 128 (Vulkan minimum, default) or 256 (-DCYFOLD_PARALLEL_THREADS=256, picked by the
+// host when maxComputeWorkGroupInvocations allows it: twice the output words per resolve step).
+#if !defined(CYFOLD_PARALLEL_THREADS)
+#define CYFOLD_PARALLEL_THREADS 128
+#endif
+static const uint kThreads = CYFOLD_PARALLEL_THREADS;
+static const uint kWarps = kThreads / 32u;
 static const uint kParallelMaxBlockBytes = 262144u;
 static const uint kTokensPerChunk = 512u;   // token records kept in groupshared per chunk
 static const uint kWordsPerLaneStep = 2u;   // output words per thread between two barriers
 static const uint kStepWords = kThreads * kWordsPerLaneStep;
 static const uint kStepBytes = kStepWords * 4u;
-static const uint kStepLog2 = 10u;          // kStepBytes == 1 << kStepLog2
+static const uint kStepLog2 = (kThreads == 256u) ? 11u : 10u; // kStepBytes == 1 << kStepLog2
 static const uint kPending = 0x80000000u;   // resolve entry flag: low bits = index of the source byte
 static const uint kScratchSlots = 5u;       // rANS literals / litLen / matchLen / offset codes / stage
 
-groupshared uint s_tokOut[kTokensPerChunk + 1u]; // output position of the token's first byte (+ sentinel)
-groupshared uint s_tokMatch[kTokensPerChunk];    // output position of the token's first match byte
-groupshared uint s_tokLit[kTokensPerChunk];      // literal-stream index of the token's first literal
-groupshared uint s_tokOff[kTokensPerChunk];      // match offset (0 = no match)
-groupshared uint s_preA[kTokensPerChunk / 4u + 2u];        // chunk bytes: Fast tokens / Balanced litLen codes
-groupshared uint s_preB[2u * kTokensPerChunk / 4u + 2u];   // Fast ext8 (<= 2 per token) / Balanced matchLen codes
-groupshared uint s_preC[3u * kTokensPerChunk / 4u + 2u];   // Fast offsets (<= 3 B per token) / Balanced offset codes
+// One groupshared pool aliased by the successive phases of a block (rANS tables, then LZ token records
+// and resolve entries, then Structured filter scratch), so that all four rANS tables fit next to each
+// other inside the 32 KiB Vulkan minimum.
+//   LZ phase      : token records (4 x 512 + 1), chunk preload (130 + 258 + 386), resolve entries.
+static const uint kPoolTokOut = 0u;                      // 513: output position of a token's first byte
+static const uint kPoolTokMatch = 513u;                  // 512: output position of its first match byte
+static const uint kPoolTokLit = 1025u;                   // 512: literal-stream index of its first literal
+static const uint kPoolTokOff = 1537u;                   // 512: match offset (0 = no match)
+static const uint kPoolPreA = 2049u;                     // 130: Fast tokens / Balanced litLen codes
+static const uint kPoolPreB = 2179u;                     // 258: Fast ext8 / Balanced matchLen codes
+static const uint kPoolPreC = 2437u;                     // 386: Fast offsets / Balanced offset codes
+static const uint kPoolPv = 2823u;                       // kStepBytes: pointer-jumping entries (2 x 16-bit)
+static const uint kPoolLzWords = kPoolPv + kStepBytes;
+//   rANS phase    : per stream: slot -> symbol (1024), symbol -> freq | cdf (256), entry -> cdf | sym
+//                   (256), lane word offsets / ends (2 x 32), lane bytes (32).
+static const uint kRansSlot = 0u;
+static const uint kRansFc = 1024u;
+static const uint kRansEcdf = 1280u;
+static const uint kRansLaneOff = 1536u;
+static const uint kRansLaneEnd = 1568u;
+static const uint kRansLaneBytes = 1600u;
+static const uint kRansStreamWords = 1632u;
+static const uint kPoolRansWords = 4u * kRansStreamWords;
+#if defined(CYFOLD_PARALLEL_NEEDS_RANS)
+static const uint kPoolWords = kPoolRansWords > kPoolLzWords ? kPoolRansWords : kPoolLzWords;
+#else
+static const uint kPoolWords = kPoolLzWords;
+#endif
+groupshared uint s_pool[kPoolWords];
+
 groupshared uint s_scan[32];
 groupshared uint s_rep[96];                      // repeat-offset scan fallback (3 x 32)
 groupshared uint s_flag;
 groupshared uint s_carry[2];                     // resolved bytes of a word split between two chunks
-// Pointer-jumping entries, 16 bits per step byte (value, or 0x8000 | source index), double-buffered:
-// buffer b holds byte i at s_pv[b * kStepBytes / 2 + i / 2], half i & 1. A thread owns the two uints
-// of each of its words, so there are no sub-word write races.
-groupshared uint s_pv[kStepBytes];
 groupshared uint s_pendStamp[2];                 // "some entry is still pending" (unique stamp per round)
-// rANS32 decode tables (128-thread variant of CyFoldShared's decoder).
-groupshared uint s_rSlotToSym[1024];
-groupshared uint s_rSymFreqCdf[256];
-groupshared uint s_rLaneWordOff[32];
-groupshared uint s_rLaneWordEnd[32];
-groupshared uint s_rLaneBytes[32];
 groupshared uint s_rErr;
+groupshared uint s_rTableErr[4];
 
 // ---------------------------------------------------------------------------------------------
 // Collectives. Every warp feeds identical values (redundant parse), so the result is the same in all
@@ -241,16 +261,16 @@ uint loadFinalWordUnaligned(ResolveCtx c, uint q) {
     return (w0 >> sh) | (w1 << (32u - sh));
 }
 
-// Largest k in [lo, hi) with s_tokOut[k] <= p (requires s_tokOut[lo] <= p).
+// Largest k in [lo, hi) with s_pool[kPoolTokOut + (k)] <= p (requires s_pool[kPoolTokOut + (lo)] <= p).
 uint findToken(uint p, uint lo, uint hi) {
     [unroll]
     for (uint i = 0u; i < 2u; ++i) {
-        if (lo + 1u >= hi || s_tokOut[lo + 1u] > p) return lo;
+        if (lo + 1u >= hi || s_pool[kPoolTokOut + (lo + 1u)] > p) return lo;
         lo += 1u;
     }
     while (hi - lo > 1u) {
         uint mid = (lo + hi) >> 1u;
-        if (s_tokOut[mid] <= p) lo = mid; else hi = mid;
+        if (s_pool[kPoolTokOut + (mid)] <= p) lo = mid; else hi = mid;
     }
     return lo;
 }
@@ -263,8 +283,8 @@ uint carryByte(ResolveCtx c, uint p) {
 // index of the source byte. Further hops are left to the pointer-jumping rounds (chasing them here
 // diverges badly: measured slower).
 uint matchHop(ResolveCtx c, uint p, uint k) {
-    uint ms = s_tokMatch[k];
-    uint off = s_tokOff[k]; // 1 <= off <= ms (validated in pass 1)
+    uint ms = s_pool[kPoolTokMatch + (k)];
+    uint off = s_pool[kPoolTokOff + (k)]; // 1 <= off <= ms (validated in pass 1)
     uint q = p - off;
     if (q >= ms) q = (ms - off) + ((p - ms) % off); // periodic self-overlapping match
     if (q < c.memLimit) return loadFinalByte(c, q);
@@ -275,9 +295,9 @@ uint matchHop(ResolveCtx c, uint p, uint k) {
 // Single hop for byte p of the current step (chunkOut0 <= p < chunkOutEnd); k is a token index <=
 // the token of p and is advanced to it.
 uint firstHop(ResolveCtx c, uint p, inout uint k) {
-    while (k + 1u < c.chunkTokens && s_tokOut[k + 1u] <= p) k += 1u;
-    uint ms = s_tokMatch[k];
-    if (p < ms) return readLitByte(c.s, s_tokLit[k] + (p - s_tokOut[k]));
+    while (k + 1u < c.chunkTokens && s_pool[kPoolTokOut + (k + 1u)] <= p) k += 1u;
+    uint ms = s_pool[kPoolTokMatch + (k)];
+    if (p < ms) return readLitByte(c.s, s_pool[kPoolTokLit + (k)] + (p - s_pool[kPoolTokOut + (k)]));
     return matchHop(c, p, k);
 }
 
@@ -296,12 +316,12 @@ uint4 resolveWordHop(ResolveCtx c, uint w, inout uint hint) {
     if (p0 >= c.chunkOut0 && p0 + 4u <= c.chunkOutEnd) {
         uint k = findToken(p0, hint, c.chunkTokens);
         hint = k;
-        uint ms = s_tokMatch[k];
+        uint ms = s_pool[kPoolTokMatch + (k)];
         if (p0 + 4u <= ms) {
-            return wordBytes(readLitWord(c.s, s_tokLit[k] + (p0 - s_tokOut[k])));
+            return wordBytes(readLitWord(c.s, s_pool[kPoolTokLit + (k)] + (p0 - s_pool[kPoolTokOut + (k)])));
         }
-        if (p0 >= ms && p0 + 4u <= s_tokOut[k + 1u]) {
-            uint off = s_tokOff[k];
+        if (p0 >= ms && p0 + 4u <= s_pool[kPoolTokOut + (k + 1u)]) {
+            uint off = s_pool[kPoolTokOff + (k)];
             if (off >= 4u && p0 - off + 4u <= c.memLimit) {
                 return wordBytes(loadFinalWordUnaligned(c, p0 - off));
             }
@@ -337,7 +357,7 @@ uint encodeEntry(uint e) {
 }
 
 uint loadEntry(uint buf, uint i) {
-    uint h = (s_pv[buf * (kStepBytes / 2u) + (i >> 1u)] >> ((i & 1u) * 16u)) & 0xFFFFu;
+    uint h = (s_pool[kPoolPv + (buf * (kStepBytes / 2u) + (i >> 1u))] >> ((i & 1u) * 16u)) & 0xFFFFu;
     return ((h & 0x8000u) != 0u) ? (kPending | (h & (kStepBytes - 1u))) : h;
 }
 
@@ -353,8 +373,8 @@ uint4 jumpEntries(uint buf, uint4 e) {
 // Entries of step word `wordIdx` into buffer `buf`.
 void storeEntries(uint buf, uint wordIdx, uint4 e) {
     uint base = buf * (kStepBytes / 2u) + wordIdx * 2u;
-    s_pv[base] = encodeEntry(e.x) | (encodeEntry(e.y) << 16u);
-    s_pv[base + 1u] = encodeEntry(e.z) | (encodeEntry(e.w) << 16u);
+    s_pool[kPoolPv + (base)] = encodeEntry(e.x) | (encodeEntry(e.y) << 16u);
+    s_pool[kPoolPv + (base + 1u)] = encodeEntry(e.z) | (encodeEntry(e.w) << 16u);
 }
 
 // Packs four resolved entries (pending bits cannot remain after the jumping rounds; masked anyway).
@@ -383,10 +403,10 @@ ResolveState beginResolve(uint tid) {
 }
 
 // Pass 2 for the chunk whose chunkTokens records (output range [chunkOut0, chunkOutEnd), every token
-// >= 1 byte) are in groupshared. Writes s_tokOut[chunkTokens] itself. All threads, uniform.
+// >= 1 byte) are in groupshared. Writes s_pool[kPoolTokOut + (chunkTokens)] itself. All threads, uniform.
 void resolveChunk(LzStreams s, uint chunkOut0, uint chunkOutEnd, uint chunkTokens, bool lastChunk,
                   inout ResolveState st, uint tid) {
-    if (tid == 0u) s_tokOut[chunkTokens] = chunkOutEnd;
+    if (tid == 0u) s_pool[kPoolTokOut + (chunkTokens)] = chunkOutEnd;
     GroupMemoryBarrierWithGroupSync();
 
     uint wFirst = chunkOut0 >> 2u;
@@ -525,9 +545,9 @@ uint decodeParallelFastPayload(uint payloadOff, uint payloadSize, bool dstScratc
         uint offStart = offsetsPtr + offBase * offsetWidth;
         uint offA = offStart & ~3u;
         uint offWords = offAvail == 0u ? 0u : (offStart + offAvail * offsetWidth - offA + 3u) >> 2u; // <= 385
-        for (uint i = tid; i < tokWords; i += kThreads) s_preA[i] = gCompressed.Load(tokA + i * 4u);
-        for (uint i = tid; i < ext8Words; i += kThreads) s_preB[i] = gCompressed.Load(ext8A + i * 4u);
-        for (uint i = tid; i < offWords; i += kThreads) s_preC[i] = gCompressed.Load(offA + i * 4u);
+        for (uint i = tid; i < tokWords; i += kThreads) s_pool[kPoolPreA + (i)] = gCompressed.Load(tokA + i * 4u);
+        for (uint i = tid; i < ext8Words; i += kThreads) s_pool[kPoolPreB + (i)] = gCompressed.Load(ext8A + i * 4u);
+        for (uint i = tid; i < offWords; i += kThreads) s_pool[kPoolPreC + (i)] = gCompressed.Load(offA + i * 4u);
         uint ext8Chunk0 = ext8Base;
         uint offChunk0 = offBase;
         GroupMemoryBarrierWithGroupSync();
@@ -538,7 +558,7 @@ uint decodeParallelFastPayload(uint payloadOff, uint payloadSize, bool dstScratc
             uint tok = 0u;
             if (active) {
                 uint x = tokStart + t;
-                tok = preByte(s_preA[(x - tokA) >> 2u], x);
+                tok = preByte(s_pool[kPoolPreA + ((x - tokA) >> 2u)], x);
             }
             uint ln = tok >> 4u;
             uint mn = tok & 0x0Fu;
@@ -560,9 +580,9 @@ uint decodeParallelFastPayload(uint payloadOff, uint payloadSize, bool dstScratc
                     bad = true;
                 } else {
                     uint x = ext8Start + (e8 - ext8Chunk0);
-                    if (litExt != 0u) litE = preByte(s_preB[(x - ext8A) >> 2u], x);
+                    if (litExt != 0u) litE = preByte(s_pool[kPoolPreB + ((x - ext8A) >> 2u)], x);
                     x += litExt;
-                    if (matExt != 0u) matE = preByte(s_preB[(x - ext8A) >> 2u], x);
+                    if (matExt != 0u) matE = preByte(s_pool[kPoolPreB + ((x - ext8A) >> 2u)], x);
                 }
             }
             uint litWide = (litExt != 0u && litE == 255u) ? 1u : 0u;
@@ -591,8 +611,8 @@ uint decodeParallelFastPayload(uint payloadOff, uint payloadSize, bool dstScratc
                     uint x = offStart + (offIdx - offChunk0) * offsetWidth;
                     uint wi = (x - offA) >> 2u;
                     uint sh = (x & 3u) * 8u;
-                    uint w0 = s_preC[wi];
-                    uint w1 = s_preC[wi + 1u]; // slack word; only used for bytes inside the preload
+                    uint w0 = s_pool[kPoolPreC + (wi)];
+                    uint w1 = s_pool[kPoolPreC + (wi + 1u)]; // slack word; only used for bytes inside the preload
                     offset = (sh == 0u) ? w0 : ((w0 >> sh) | (w1 << (32u - sh)));
                     offset = (offsetWidth == 3u) ? (offset & 0xFFFFFFu) : (offset & 0xFFFFu);
                 }
@@ -615,10 +635,10 @@ uint decodeParallelFastPayload(uint payloadOff, uint payloadSize, bool dstScratc
                 if (litSrc + litLen > literalCount || matchStart + matchLen > outSize) bad = true;
                 if (hasMatch != 0u && (offset == 0u || offset > matchStart)) bad = true;
                 if (tid < 32u) {
-                    s_tokOut[t] = outStart;
-                    s_tokMatch[t] = matchStart;
-                    s_tokLit[t] = litSrc;
-                    s_tokOff[t] = offset;
+                    s_pool[kPoolTokOut + (t)] = outStart;
+                    s_pool[kPoolTokMatch + (t)] = matchStart;
+                    s_pool[kPoolTokLit + (t)] = litSrc;
+                    s_pool[kPoolTokOff + (t)] = offset;
                 }
             }
 
@@ -652,199 +672,258 @@ uint decodeParallelFastPayload(uint payloadOff, uint payloadSize, bool dstScratc
 }
 
 // ---------------------------------------------------------------------------------------------
-// rANS32 sub-stream decoder, 128-thread variant of CyFoldShared::decodeRans32Substream (same
-// validation and error codes): lanes 0..31 decode, every thread takes part in the barriers.
-// Writes at most alignUp4(expectedSymbols) bytes at gScratch[dstOff..); expectedSymbols <= slotBytes.
+// The four rANS32 sub-streams of a Balanced block, decoded concurrently: warp k (threads 32k..32k+31)
+// decodes stream k with its 32 interleaved states. Same validation and error codes as
+// CyFoldShared::decodeRans32Substream; the tables are built by the whole workgroup. Stream k writes at
+// most alignUp4(expected[k]) bytes at gScratch[dstOff[k]..); expected[k] <= slotBytes is checked here.
 // ---------------------------------------------------------------------------------------------
-uint decodeRans32SubstreamParallel(uint subOff, uint subSize, uint dstOff, uint expectedSymbols, uint slotBytes,
-                                   bool useWave, uint tid) {
-    if (subSize < 16u) return 201u;
+#if defined(CYFOLD_PARALLEL_NEEDS_RANS)
+uint ransPool(uint k, uint region) {
+    return k * kRansStreamWords + region;
+}
 
-    uint symbolCount = cyfold::readU32Unaligned(gCompressed, subOff + 0u);
-    uint streamBytes = cyfold::readU32Unaligned(gCompressed, subOff + 4u);
-    uint activeCount = cyfold::readU32Unaligned(gCompressed, subOff + 8u);
-    uint flags = cyfold::readU32Unaligned(gCompressed, subOff + 12u);
-
-    if (symbolCount != expectedSymbols) return 202u;
-    if (symbolCount == 0u) return 0u;
-    if (symbolCount > slotBytes) return 215u;
-
-    if ((flags & cyfold::gpu::kRansFlagRaw) != 0u) {
-        if (symbolCount > subSize - 16u) return 203u;
-        copyRawCompressedToDst(true, subOff + 16u, dstOff, symbolCount, tid);
-        workgroupStorageBarrier();
-        return 0u;
-    }
-
-    if ((flags & cyfold::gpu::kRansFlagSingleSymbol) != 0u) {
-        if (activeCount != 1u || subSize < 20u) return 204u;
-        uint entry = cyfold::readU32Unaligned(gCompressed, subOff + 16u);
-        uint sym = entry & 0xFFu;
-        if ((entry >> 8u) != cyfold::gpu::kRansProbScale) return 205u;
-        uint fillWord = sym | (sym << 8u) | (sym << 16u) | (sym << 24u);
-        uint words = (symbolCount + 3u) >> 2u;
-        for (uint w = tid; w < words; w += kThreads) gScratch.Store(dstOff + w * 4u, fillWord);
-        workgroupStorageBarrier();
-        return 0u;
-    }
-
-    if (activeCount < 2u || activeCount > 256u) return 206u;
-
-    uint wordsRel = 16u + activeCount * 4u + 128u + 64u; // <= 1232
-    uint tableOff = subOff + 16u;
-    uint statesOff = tableOff + activeCount * 4u;
-    uint countsOff = statesOff + 128u;
-    uint wordsOff = subOff + wordsRel;
-
-    if (wordsRel > subSize || streamBytes > subSize - wordsRel || (streamBytes & 1u) != 0u) return 207u;
-
-    for (uint i = tid; i < 1024u; i += kThreads) s_rSlotToSym[i] = 0u;
-    for (uint i = tid; i < 256u; i += kThreads) s_rSymFreqCdf[i] = 0u;
-    GroupMemoryBarrierWithGroupSync();
-
-    uint tableErr = 0u;
-    if (tid == 0u) {
-        uint cdf = 0u;
-        int prevSym = -1;
-        for (uint i = 0u; i < activeCount; ++i) {
-            uint entry = cyfold::readU32Unaligned(gCompressed, tableOff + i * 4u);
-            uint sym = entry & 0xFFu;
-            uint freq = entry >> 8u;
-            if (int(sym) <= prevSym || freq == 0u || freq >= 4096u || cdf + freq > 4096u) {
-                tableErr = 208u;
-                break;
-            }
-            s_rSymFreqCdf[sym] = freq | (cdf << 16u);
-            for (uint slot = cdf; slot < cdf + freq; ++slot) {
-                s_rSlotToSym[slot >> 2u] |= (sym << ((slot & 3u) * 8u));
-            }
-            cdf += freq;
-            prevSym = int(sym);
-        }
-        if (tableErr == 0u && cdf != 4096u) tableErr = 209u;
-        if (tableErr == 0u) {
-            uint totalWords = 0u;
-            for (uint l = 0u; l < 32u; ++l) {
-                uint wcount = cyfold::readU16(gCompressed, countsOff + l * 2u);
-                s_rLaneWordOff[l] = totalWords;
-                s_rLaneWordEnd[l] = totalWords + wcount;
-                totalWords += wcount;
-            }
-            if (totalWords * 2u != streamBytes) tableErr = 210u;
+// One rANS decode step of lane state `state` with stream k's tables; returns the symbol.
+uint ransStep(uint k, inout uint state, inout uint cursor, uint endCur, uint wordsOff, inout uint laneErr,
+              uint errCode) {
+    uint slot = state & 4095u;
+    uint sym = (s_pool[ransPool(k, kRansSlot) + (slot >> 2u)] >> ((slot & 3u) * 8u)) & 0xFFu;
+    uint fc = s_pool[ransPool(k, kRansFc) + sym];
+    state = (fc & 0xFFFFu) * (state >> 12u) + (slot - (fc >> 16u));
+    if (state < cyfold::gpu::kRansStateLowerBound) {
+        if (cursor >= endCur) {
+            laneErr = errCode;
+        } else {
+            uint w = cyfold::readU16(gCompressed, wordsOff + cursor * 2u);
+            cursor += 1u;
+            state = (state << 16u) | w;
         }
     }
-    tableErr = shareThread0(tid, tableErr); // also publishes the tables
-    if (tableErr != 0u) return tableErr;
+    return sym;
+}
+
+uint decodeRansStreams4(uint4 subOffs, uint4 subSizes, uint4 dstOffs, uint4 expected, uint slotBytes,
+                        bool useWave, uint tid) {
+    // ---- Headers (uniform: every thread reads every header).
+    uint kind[4];        // 0 = empty, 1 = raw, 2 = single symbol, 3 = table
+    uint symbols[4];
+    uint actives[4];
+    uint tableOffs[4];
+    uint statesOffs[4];
+    uint countsOffs[4];
+    uint wordsOffs[4];
+    uint streamBytes[4];
+    uint singleSym[4];
+    for (uint k = 0u; k < 4u; ++k) {
+        kind[k] = 0u;
+        symbols[k] = 0u;
+        actives[k] = 0u;
+        tableOffs[k] = 0u;
+        statesOffs[k] = 0u;
+        countsOffs[k] = 0u;
+        wordsOffs[k] = 0u;
+        streamBytes[k] = 0u;
+        singleSym[k] = 0u;
+        uint subOff = subOffs[k];
+        uint subSize = subSizes[k];
+        if (subSize < 16u) return 201u;
+        uint symbolCount = cyfold::readU32Unaligned(gCompressed, subOff + 0u);
+        uint sb = cyfold::readU32Unaligned(gCompressed, subOff + 4u);
+        uint activeCount = cyfold::readU32Unaligned(gCompressed, subOff + 8u);
+        uint flags = cyfold::readU32Unaligned(gCompressed, subOff + 12u);
+        if (symbolCount != expected[k]) return 202u;
+        if (symbolCount == 0u) continue;
+        if (symbolCount > slotBytes) return 215u;
+        symbols[k] = symbolCount;
+        if ((flags & cyfold::gpu::kRansFlagRaw) != 0u) {
+            if (symbolCount > subSize - 16u) return 203u;
+            kind[k] = 1u;
+            continue;
+        }
+        if ((flags & cyfold::gpu::kRansFlagSingleSymbol) != 0u) {
+            if (activeCount != 1u || subSize < 20u) return 204u;
+            uint entry = cyfold::readU32Unaligned(gCompressed, subOff + 16u);
+            if ((entry >> 8u) != cyfold::gpu::kRansProbScale) return 205u;
+            singleSym[k] = entry & 0xFFu;
+            kind[k] = 2u;
+            continue;
+        }
+        if (activeCount < 2u || activeCount > 256u) return 206u;
+        uint wordsRel = 16u + activeCount * 4u + 128u + 64u; // <= 1232
+        if (wordsRel > subSize || sb > subSize - wordsRel || (sb & 1u) != 0u) return 207u;
+        kind[k] = 3u;
+        actives[k] = activeCount;
+        tableOffs[k] = subOff + 16u;
+        statesOffs[k] = subOff + 16u + activeCount * 4u;
+        countsOffs[k] = statesOffs[k] + 128u;
+        wordsOffs[k] = subOff + wordsRel;
+        streamBytes[k] = sb;
+    }
+
+    // ---- Raw / single-symbol streams: plain parallel copies; zero the table streams' lookup tables.
+    for (uint k = 0u; k < 4u; ++k) {
+        if (kind[k] == 1u) {
+            copyRawCompressedToDst(true, subOffs[k] + 16u, dstOffs[k], symbols[k], tid);
+        } else if (kind[k] == 2u) {
+            uint sym = singleSym[k];
+            uint fillWord = sym | (sym << 8u) | (sym << 16u) | (sym << 24u);
+            uint words = (symbols[k] + 3u) >> 2u;
+            for (uint w = tid; w < words; w += kThreads) gScratch.Store(dstOffs[k] + w * 4u, fillWord);
+        } else if (kind[k] == 3u) {
+            for (uint i = tid; i < 1280u; i += kThreads) s_pool[ransPool(k, kRansSlot) + i] = 0u;
+        }
+    }
+    if (tid < 4u) s_rTableErr[tid] = 0u;
     if (tid == 0u) s_rErr = 0u;
     GroupMemoryBarrierWithGroupSync();
 
-    bool lane = tid < 32u;
+    // ---- Tables. Thread k validates stream k's sorted (symbol, freq) entries and computes the
+    // cumulative frequencies and lane word ranges (<= 256 + 32 iterations); the 4096-slot fills then
+    // run on the whole workgroup.
+    if (tid < 4u && kind[tid] == 3u) {
+        uint k = tid;
+        uint err = 0u;
+        uint cdf = 0u;
+        int prevSym = -1;
+        for (uint i = 0u; i < actives[k]; ++i) {
+            uint entry = cyfold::readU32Unaligned(gCompressed, tableOffs[k] + i * 4u);
+            uint sym = entry & 0xFFu;
+            uint freq = entry >> 8u;
+            if (int(sym) <= prevSym || freq == 0u || freq >= 4096u || cdf + freq > 4096u) {
+                err = 208u;
+                break;
+            }
+            s_pool[ransPool(k, kRansFc) + sym] = freq | (cdf << 16u);
+            s_pool[ransPool(k, kRansEcdf) + i] = cdf | (sym << 16u);
+            cdf += freq;
+            prevSym = int(sym);
+        }
+        if (err == 0u && cdf != 4096u) err = 209u;
+        if (err == 0u) {
+            uint totalWords = 0u;
+            for (uint l = 0u; l < 32u; ++l) {
+                uint wcount = cyfold::readU16(gCompressed, countsOffs[k] + l * 2u);
+                s_pool[ransPool(k, kRansLaneOff) + l] = totalWords;
+                s_pool[ransPool(k, kRansLaneEnd) + l] = totalWords + wcount;
+                totalWords += wcount;
+            }
+            if (totalWords * 2u != streamBytes[k]) err = 210u;
+        }
+        s_rTableErr[k] = err;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    for (uint k = 0u; k < 4u; ++k) {
+        uint e = s_rTableErr[k];
+        if (e != 0u) {
+            GroupMemoryBarrierWithGroupSync(); // uniform: every thread read every s_rTableErr
+            return e;
+        }
+    }
+    // Slot fill: one packed word (4 consecutive slots) per item; entries are sorted by cdf.
+    for (uint item = tid; item < 4096u; item += kThreads) {
+        uint k = item >> 10u;
+        if (kind[k] != 3u) continue;
+        uint w = item & 1023u;
+        uint slot0 = w * 4u;
+        uint lo = 0u;
+        uint hi = actives[k];
+        while (hi - lo > 1u) {
+            uint mid = (lo + hi) >> 1u;
+            if ((s_pool[ransPool(k, kRansEcdf) + mid] & 0xFFFFu) <= slot0) lo = mid; else hi = mid;
+        }
+        uint packed = 0u;
+        uint e = lo;
+        for (uint b = 0u; b < 4u; ++b) {
+            uint slot = slot0 + b;
+            while (e + 1u < actives[k] && (s_pool[ransPool(k, kRansEcdf) + e + 1u] & 0xFFFFu) <= slot) e += 1u;
+            packed |= ((s_pool[ransPool(k, kRansEcdf) + e] >> 16u) & 0xFFu) << (b * 8u);
+        }
+        s_pool[ransPool(k, kRansSlot) + w] = packed;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // ---- Decode: warp k owns stream k.
+    uint warp = tid >> 5u;
+    uint lane = tid & 31u;
+    bool mine = warp < 4u && kind[min(warp, 3u)] == 3u;
+    uint k = min(warp, 3u);
     uint state = 0u;
     uint cursor = 0u;
     uint endCur = 0u;
     uint laneErr = 0u;
-    if (lane) {
-        state = cyfold::readU32Unaligned(gCompressed, statesOff + tid * 4u);
-        cursor = s_rLaneWordOff[tid];
-        endCur = s_rLaneWordEnd[tid];
+    uint wordsOff = wordsOffs[k];
+    uint dstOff = dstOffs[k];
+    uint myRounds = mine ? (symbols[k] >> 5u) : 0u;
+    uint myRem = mine ? (symbols[k] & 31u) : 0u;
+    if (mine) {
+        state = cyfold::readU32Unaligned(gCompressed, statesOffs[k] + lane * 4u);
+        cursor = s_pool[ransPool(k, kRansLaneOff) + lane];
+        endCur = s_pool[ransPool(k, kRansLaneEnd) + lane];
         laneErr = (state < cyfold::gpu::kRansStateLowerBound) ? 211u : 0u;
     }
-
-    uint fullRounds = symbolCount >> 5u;
-    uint rem = symbolCount & 31u;
-    uint packLaneBase = (tid & 7u) * 4u;
+    uint packLaneBase = (lane & 7u) * 4u;
 
     if (useWave) {
-        // Warp 0 is exactly one 32-lane subgroup: barrier-free shuffle pack; other warps skip.
-        if (lane) {
-            for (uint r = 0u; r < fullRounds; ++r) {
+        // Each warp is one 32-lane subgroup: barrier-free shuffle pack inside the warp.
+        if (mine) {
+            for (uint r = 0u; r < myRounds; ++r) {
                 uint sym = 0u;
-                if (laneErr == 0u) {
-                    uint slot = state & 4095u;
-                    sym = (s_rSlotToSym[slot >> 2u] >> ((slot & 3u) * 8u)) & 0xFFu;
-                    uint fc = s_rSymFreqCdf[sym];
-                    state = (fc & 0xFFFFu) * (state >> 12u) + (slot - (fc >> 16u));
-                    if (state < cyfold::gpu::kRansStateLowerBound) {
-                        if (cursor >= endCur) { laneErr = 212u; }
-                        else {
-                            uint w = cyfold::readU16(gCompressed, wordsOff + cursor * 2u);
-                            cursor += 1u;
-                            state = (state << 16u) | w;
-                        }
-                    }
-                }
+                if (laneErr == 0u) sym = ransStep(k, state, cursor, endCur, wordsOff, laneErr, 212u);
                 uint b0 = WaveReadLaneAt(sym, packLaneBase + 0u);
                 uint b1 = WaveReadLaneAt(sym, packLaneBase + 1u);
                 uint b2 = WaveReadLaneAt(sym, packLaneBase + 2u);
                 uint b3 = WaveReadLaneAt(sym, packLaneBase + 3u);
-                if (tid < 8u) {
-                    gScratch.Store(dstOff + r * 32u + tid * 4u, b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u));
+                if (lane < 8u) {
+                    gScratch.Store(dstOff + r * 32u + lane * 4u, b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u));
                 }
             }
         }
     } else {
-        for (uint r = 0u; r < fullRounds; ++r) {
+        // Groupshared pack; the round loop is uniform (the longest stream's round count).
+        uint maxRounds = 0u;
+        for (uint j = 0u; j < 4u; ++j) {
+            if (kind[j] == 3u) maxRounds = max(maxRounds, symbols[j] >> 5u);
+        }
+        for (uint r = 0u; r < maxRounds; ++r) {
+            bool act = mine && r < myRounds;
             uint sym = 0u;
-            if (lane && laneErr == 0u) {
-                uint slot = state & 4095u;
-                sym = (s_rSlotToSym[slot >> 2u] >> ((slot & 3u) * 8u)) & 0xFFu;
-                uint fc = s_rSymFreqCdf[sym];
-                state = (fc & 0xFFFFu) * (state >> 12u) + (slot - (fc >> 16u));
-                if (state < cyfold::gpu::kRansStateLowerBound) {
-                    if (cursor >= endCur) { laneErr = 212u; }
-                    else {
-                        uint w = cyfold::readU16(gCompressed, wordsOff + cursor * 2u);
-                        cursor += 1u;
-                        state = (state << 16u) | w;
-                    }
-                }
-            }
-            if (lane) s_rLaneBytes[tid] = sym;
+            if (act && laneErr == 0u) sym = ransStep(k, state, cursor, endCur, wordsOff, laneErr, 212u);
+            if (act) s_pool[ransPool(k, kRansLaneBytes) + lane] = sym;
             GroupMemoryBarrierWithGroupSync();
-            if (tid < 8u) {
-                uint packed = s_rLaneBytes[tid * 4u + 0u] | (s_rLaneBytes[tid * 4u + 1u] << 8u) |
-                              (s_rLaneBytes[tid * 4u + 2u] << 16u) | (s_rLaneBytes[tid * 4u + 3u] << 24u);
-                gScratch.Store(dstOff + r * 32u + tid * 4u, packed);
+            if (act && lane < 8u) {
+                uint base = ransPool(k, kRansLaneBytes) + lane * 4u;
+                uint packed = s_pool[base] | (s_pool[base + 1u] << 8u) | (s_pool[base + 2u] << 16u) |
+                              (s_pool[base + 3u] << 24u);
+                gScratch.Store(dstOff + r * 32u + lane * 4u, packed);
             }
             GroupMemoryBarrierWithGroupSync();
         }
     }
 
-    if (rem > 0u) {
+    // Tails (uniform: every thread takes part in the barriers).
+    {
         uint sym = 0u;
-        if (lane && tid < rem && laneErr == 0u) {
-            uint slot = state & 4095u;
-            sym = (s_rSlotToSym[slot >> 2u] >> ((slot & 3u) * 8u)) & 0xFFu;
-            uint fc = s_rSymFreqCdf[sym];
-            state = (fc & 0xFFFFu) * (state >> 12u) + (slot - (fc >> 16u));
-            if (state < cyfold::gpu::kRansStateLowerBound) {
-                if (cursor >= endCur) { laneErr = 213u; }
-                else {
-                    uint w = cyfold::readU16(gCompressed, wordsOff + cursor * 2u);
-                    cursor += 1u;
-                    state = (state << 16u) | w;
-                }
-            }
-        }
-        if (lane) s_rLaneBytes[tid] = sym;
+        if (mine && lane < myRem && laneErr == 0u) sym = ransStep(k, state, cursor, endCur, wordsOff, laneErr, 213u);
+        if (mine) s_pool[ransPool(k, kRansLaneBytes) + lane] = sym;
         GroupMemoryBarrierWithGroupSync();
-        uint tailWords = (rem + 3u) >> 2u;
-        if (tid < tailWords) {
-            uint packed = s_rLaneBytes[tid * 4u + 0u] | (s_rLaneBytes[tid * 4u + 1u] << 8u) |
-                          (s_rLaneBytes[tid * 4u + 2u] << 16u) | (s_rLaneBytes[tid * 4u + 3u] << 24u);
-            gScratch.Store(dstOff + fullRounds * 32u + tid * 4u, packed);
+        uint tailWords = (myRem + 3u) >> 2u;
+        if (mine && lane < tailWords) {
+            uint base = ransPool(k, kRansLaneBytes) + lane * 4u;
+            uint packed = s_pool[base] | (s_pool[base + 1u] << 8u) | (s_pool[base + 2u] << 16u) |
+                          (s_pool[base + 3u] << 24u);
+            gScratch.Store(dstOff + myRounds * 32u + lane * 4u, packed);
         }
         GroupMemoryBarrierWithGroupSync();
     }
 
-    if (lane && laneErr == 0u && (cursor != endCur || state != cyfold::gpu::kRansStateLowerBound)) laneErr = 214u;
+    if (mine && laneErr == 0u && (cursor != endCur || state != cyfold::gpu::kRansStateLowerBound)) laneErr = 214u;
     if (laneErr != 0u) InterlockedMax(s_rErr, laneErr);
-    // Storage barrier: the symbols written by lanes 0..7 are read by every thread afterwards.
+    // Storage barrier: the decoded symbols are read by every thread afterwards (and the pool is reused).
     workgroupStorageBarrier();
     uint err = s_rErr;
-    GroupMemoryBarrierWithGroupSync(); // WAR: s_rErr is reset only after every thread has read it
+    GroupMemoryBarrierWithGroupSync();
     return err;
 }
+#endif
 
 // ---------------------------------------------------------------------------------------------
 // Repeat-offset state scan (Balanced). Each sequence maps the state (rep0, rep1, rep2) by a function
@@ -916,6 +995,7 @@ uint3 repExclusiveScan(uint3 f, uint tid, bool useWave, out uint3 total) {
     return ex;
 }
 
+#if defined(CYFOLD_PARALLEL_NEEDS_RANS)
 bool parallelBalancedSliceOk(uint off, uint sz, uint total) {
     return off >= 48u && off <= total && sz <= total - off;
 }
@@ -960,13 +1040,10 @@ uint decodeParallelBalancedPayload(uint payloadOff, uint payloadSize, uint scrat
     uint scOC = scratchBase + 3u * slotBytes;
 
     bool useWave = warpsAreSubgroups(tid);
-    uint err = decodeRans32SubstreamParallel(payloadOff + offLit, szLit, scLit, litCount, slotBytes, useWave, tid);
-    if (err != 0u) return err;
-    err = decodeRans32SubstreamParallel(payloadOff + offLL, szLL, scLL, seqCount, slotBytes, useWave, tid);
-    if (err != 0u) return err;
-    err = decodeRans32SubstreamParallel(payloadOff + offML, szML, scML, seqCount, slotBytes, useWave, tid);
-    if (err != 0u) return err;
-    err = decodeRans32SubstreamParallel(payloadOff + offOC, szOC, scOC, seqCount, slotBytes, useWave, tid);
+    uint err = decodeRansStreams4(
+        uint4(payloadOff + offLit, payloadOff + offLL, payloadOff + offML, payloadOff + offOC),
+        uint4(szLit, szLL, szML, szOC), uint4(scLit, scLL, scML, scOC), uint4(litCount, seqCount, seqCount, seqCount),
+        slotBytes, useWave, tid);
     if (err != 0u) return err;
 
     LzStreams s;
@@ -998,9 +1075,9 @@ uint decodeParallelBalancedPayload(uint payloadOff, uint payloadSize, uint scrat
         uint mlA = (scML + tokBase) & ~3u;
         uint ocA = (scOC + tokBase) & ~3u;
         for (uint i = tid; i < codeWords; i += kThreads) {
-            s_preA[i] = gScratch.Load(llA + i * 4u);
-            s_preB[i] = gScratch.Load(mlA + i * 4u);
-            s_preC[i] = gScratch.Load(ocA + i * 4u);
+            s_pool[kPoolPreA + (i)] = gScratch.Load(llA + i * 4u);
+            s_pool[kPoolPreB + (i)] = gScratch.Load(mlA + i * 4u);
+            s_pool[kPoolPreC + (i)] = gScratch.Load(ocA + i * 4u);
         }
         GroupMemoryBarrierWithGroupSync();
 
@@ -1018,9 +1095,9 @@ uint decodeParallelBalancedPayload(uint payloadOff, uint payloadSize, uint scrat
                 // Slots are 4-byte aligned multiples of slotBytes, so the three streams share alignment.
                 uint xi = ((scLL + g) - llA) >> 2u;
                 uint sh = ((scLL + g) & 3u) * 8u;
-                ll = (s_preA[xi] >> sh) & 0xFFu;
-                ml = (s_preB[xi] >> sh) & 0xFFu;
-                oc = (s_preC[xi] >> sh) & 0xFFu;
+                ll = (s_pool[kPoolPreA + (xi)] >> sh) & 0xFFu;
+                ml = (s_pool[kPoolPreB + (xi)] >> sh) & 0xFFu;
+                oc = (s_pool[kPoolPreC + (xi)] >> sh) & 0xFFu;
             }
             uint exLL = (isSeq && ll == 255u) ? 3u : 0u;
             uint exML = (isSeq && ml == 255u) ? 3u : 0u;
@@ -1072,10 +1149,10 @@ uint decodeParallelBalancedPayload(uint payloadOff, uint payloadSize, uint scrat
                 if (litSrc + litLen > litCount || matchStart + matchLen > outSize) bad = true;
                 if (isSeq && (offset == 0u || offset > matchStart)) bad = true;
                 if (tid < 32u) {
-                    s_tokOut[t] = outStart;
-                    s_tokMatch[t] = matchStart;
-                    s_tokLit[t] = litSrc;
-                    s_tokOff[t] = isSeq ? offset : 0u;
+                    s_pool[kPoolTokOut + (t)] = outStart;
+                    s_pool[kPoolTokMatch + (t)] = matchStart;
+                    s_pool[kPoolTokLit + (t)] = litSrc;
+                    s_pool[kPoolTokOff + (t)] = isSeq ? offset : 0u;
                 }
             }
 
@@ -1102,3 +1179,4 @@ uint decodeParallelBalancedPayload(uint payloadOff, uint payloadSize, uint scrat
     if (outBase != outSize || litBase != litCount || extraBase != extraSize) return 313u;
     return 0u;
 }
+#endif // CYFOLD_PARALLEL_NEEDS_RANS

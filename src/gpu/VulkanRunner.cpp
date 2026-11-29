@@ -21,12 +21,10 @@ namespace {
 
 // Largest groupshared footprint of the decode shaders: the classic rANS shaders need
 // (1024 + 256 + 4096 + 3 * 32 + 1) * 4 = 21892 B; the parallel-layout shaders (ParallelLzEngine.slang)
-// need token records + chunk preload + scans + pointer-jumping entries + rANS tables = 21432 B.
-// Both fit the 32 KiB Vulkan 1.3 minimum.
+// need their pool (four rANS tables of 1632 words, which also holds the LZ records and resolve entries
+// of either workgroup size) plus a few scalars = 26684 B. Both fit the 32 KiB Vulkan 1.3 minimum.
 constexpr uint32_t kRequiredSharedMemoryBytesClassic = (1024u + 256u + 4096u + 3u * 32u + 1u) * 4u;
-constexpr uint32_t kRequiredSharedMemoryBytesParallel =
-    ((4u * 512u + 1u) + (128u + 2u) + (256u + 2u) + (384u + 2u) + 32u + 96u + 1u + 2u + 1024u + 2u +
-     (1024u + 256u + 3u * 32u + 1u) + 1u) * 4u;
+constexpr uint32_t kRequiredSharedMemoryBytesParallel = (4u * 1632u + 32u + 96u + 1u + 2u + 2u + 1u + 4u + 5u) * 4u;
 constexpr uint32_t kRequiredSharedMemoryBytes =
     kRequiredSharedMemoryBytesClassic > kRequiredSharedMemoryBytesParallel ? kRequiredSharedMemoryBytesClassic
                                                                 : kRequiredSharedMemoryBytesParallel;
@@ -118,6 +116,8 @@ struct VulkanRunner::Impl {
     VkQueryPool queryPool = VK_NULL_HANDLE;
 
     std::array<VkPipeline, kGpuDecodeShaderCount> pipelines{};
+    std::array<VkPipeline, kGpuDecodeShaderCount> pipelines256{}; // 256-thread parallel-layout variants
+    uint32_t parallelWorkgroupSize = 0u;
     VkPhysicalDeviceProperties deviceProps{};
     VkPhysicalDeviceMemoryProperties memProps{};
     VkDeviceSize maxMemoryAllocationSize = 0u;
@@ -719,6 +719,36 @@ Status VulkanRunner::initialize(const VulkanRunnerConfig& config) {
         }
     }
 
+    // 256-thread parallel-layout variants: used when the device allows them (or when forced).
+    if (config.parallelWorkgroupSize != 0u && config.parallelWorkgroupSize != kGpuParallelWorkgroupSize &&
+        config.parallelWorkgroupSize != kGpuParallelWorkgroupSizeLarge) {
+        shutdown();
+        return Status::error(ErrorCode::InvalidArgument, "VulkanRunnerConfig::parallelWorkgroupSize must be 0, 128 or 256");
+    }
+    const VkPhysicalDeviceLimits& devLim = impl_->deviceProps.limits;
+    const bool large256Ok = devLim.maxComputeWorkGroupInvocations >= kGpuParallelWorkgroupSizeLarge &&
+                            devLim.maxComputeWorkGroupSize[0] >= kGpuParallelWorkgroupSizeLarge;
+    impl_->parallelWorkgroupSize = kGpuParallelWorkgroupSize;
+    if (config.parallelWorkgroupSize != kGpuParallelWorkgroupSize && large256Ok) {
+        bool all = true;
+        for (uint32_t i = 0u; i < kGpuDecodeShaderCount && all; ++i) {
+            const auto id = static_cast<GpuDecodeShader>(i);
+            if (!gpuDecodeShaderIsParallel(id)) continue;
+            const auto path = spvDir / std::string(gpuDecodeShaderSpvFile(id, kGpuParallelWorkgroupSizeLarge));
+            std::error_code ec;
+            all = std::filesystem::exists(path, ec) &&
+                  impl_->createComputePipeline(path, std::string(gpuDecodeShaderEntryPoint(id)).c_str(),
+                                               impl_->pipelines256[i]).isOk();
+        }
+        if (all) impl_->parallelWorkgroupSize = kGpuParallelWorkgroupSizeLarge;
+    }
+    if (config.parallelWorkgroupSize == kGpuParallelWorkgroupSizeLarge &&
+        impl_->parallelWorkgroupSize != kGpuParallelWorkgroupSizeLarge) {
+        shutdown();
+        return Status::error(ErrorCode::GpuError, "256-thread parallel-layout shaders unavailable on this device");
+    }
+    impl_->planOptions.parallelWorkgroupSize = impl_->parallelWorkgroupSize;
+
     impl_->initialized = true;
     return Status::ok();
 }
@@ -736,6 +766,13 @@ void VulkanRunner::shutdown() noexcept {
                 p = VK_NULL_HANDLE;
             }
         }
+        for (VkPipeline& p : impl_->pipelines256) {
+            if (p != VK_NULL_HANDLE) {
+                vkDestroyPipeline(impl_->device, p, nullptr);
+                p = VK_NULL_HANDLE;
+            }
+        }
+        impl_->parallelWorkgroupSize = 0u;
         if (impl_->queryPool != VK_NULL_HANDLE) {
             vkDestroyQueryPool(impl_->device, impl_->queryPool, nullptr);
             impl_->queryPool = VK_NULL_HANDLE;
@@ -797,6 +834,10 @@ uint32_t VulkanRunner::validationErrorCount() const noexcept {
 std::string VulkanRunner::deviceName() const {
     if (impl_ == nullptr || !impl_->initialized) return "";
     return std::string(impl_->deviceProps.deviceName);
+}
+
+uint32_t VulkanRunner::parallelWorkgroupSize() const noexcept {
+    return isInitialized() ? impl_->parallelWorkgroupSize : 0u;
 }
 
 std::vector<std::string> VulkanRunner::validationMessages() const {
@@ -999,7 +1040,12 @@ Status VulkanRunner::decompressFrame(
             }
             scratchInUse = scratchInUse || d.usesScratch;
 
-            VkPipeline pipe = impl_->pipelines[static_cast<size_t>(d.shader)];
+            VkPipeline pipe = (d.workgroupSize == kGpuParallelWorkgroupSizeLarge)
+                                  ? impl_->pipelines256[static_cast<size_t>(d.shader)]
+                                  : impl_->pipelines[static_cast<size_t>(d.shader)];
+            if (pipe == VK_NULL_HANDLE) {
+                return Status::error(ErrorCode::GpuError, "No pipeline for the planned shader / workgroup size");
+            }
             if (pipe != boundPipe) {
                 vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
                 boundPipe = pipe;
