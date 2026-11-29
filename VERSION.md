@@ -14,6 +14,7 @@ Classic-layout frames (the default) are written byte for byte as in 0.2.0 and st
   On an RTX 3090, a 1 MiB request (64 KiB blocks) now decodes in 0.7–2.0 ms on every profile, 4.4–7.2× faster than the classic layout. Structured goes from 4.6 to 1.2 ms on a half-float render target, and 256 KiB Structured blocks become 2.5–4× faster. The format is unchanged.
 - GPU shaders run on any subgroup size (groupshared fallback when subgroups are not 32-lane warps); classic and parallel shaders verified on Mesa lavapipe (8-lane subgroups) as well as on an RTX 3090.
 - `VulkanRunnerConfig::benchmarkRepeats` repeats the dispatches in one submission for stable timings; CMake `CYFOLD_PREBUILT_SHADER_DIR` reuses prebuilt SPIR-V when `slangc` is unavailable.
+- Fixed: Texture GPU decode of BC4 / BC5 / BC7 / ASTC on Adreno 740 (Meta Quest 3), classic and parallel layouts: the driver miscompiled strided byte reads of the stage buffer; the reassembly now uses aligned word loads only. GPU suites pass on NVIDIA RTX 3090, AMD RDNA2 iGPU, Adreno 740 and lavapipe; `VulkanRunner::subgroupSize()` reports the device subgroup size.
 - Fixed: GCC Debug builds with `-Werror` (AVX-512 gather intrinsics, measurement suite warnings).
 
 ## 0.2.0 (2026-11-28)

@@ -34,6 +34,30 @@ void copyStageToOutput(uint srcBase, uint dstBase, uint byteCount, uint tid) {
     }
 }
 
+// Stage-slot reads for the reassembly. Every record is read with aligned word loads only (at o & ~3,
+// + 4, + 8) and its bytes are extracted with shifts. Reading the bytes one by one at addresses
+// `base + i * 6 + c` (cyfold::readU8RW) is miscompiled by the Adreno 740 driver (Quest 3): it folds
+// ((x + c) >> 2) into (x >> 2) + (c >> 2), which is wrong whenever the addition carries into bit 2, and
+// the byte then comes from the previous word. Slot reads below may touch up to 7 bytes past a record,
+// which stay inside the stage slot (slot >= block size + 4096).
+uint stage4(uint o) {
+    uint a = o & ~3u;
+    uint sh = (o & 3u) * 8u;
+    uint w0 = gScratch.Load(a);
+    if (sh == 0u) return w0;
+    return (w0 >> sh) | (gScratch.Load(a + 4u) << (32u - sh));
+}
+
+uint2 stage8(uint o) {
+    uint a = o & ~3u;
+    uint sh = (o & 3u) * 8u;
+    uint w0 = gScratch.Load(a);
+    uint w1 = gScratch.Load(a + 4u);
+    if (sh == 0u) return uint2(w0, w1);
+    uint w2 = gScratch.Load(a + 8u);
+    return uint2((w0 >> sh) | (w1 << (32u - sh)), (w1 >> sh) | (w2 << (32u - sh)));
+}
+
 uint pack4Bytes(uint b0, uint b1, uint b2, uint b3) {
     return b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
 }
@@ -168,100 +192,58 @@ void csDecodeTexture(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadI
             gOutput.Store(dstBase + i * 8u + 4u, w1);
         }
     } else if (fmt == cyfold::gpu::kTexFmtBC4) {
+        // Block i = 2 endpoint bytes (stream 0) + 6 index bytes (stream 1).
         uint s0 = stage;
         uint s1 = stage + k * 2u;
         for (uint i = tid; i < k; i += kGroupThreads) {
-            uint b0 = cyfold::readU8RW(gScratch, s0 + i * 2u + 0u);
-            uint b1 = cyfold::readU8RW(gScratch, s0 + i * 2u + 1u);
-            uint b2 = cyfold::readU8RW(gScratch, s1 + i * 6u + 0u);
-            uint b3 = cyfold::readU8RW(gScratch, s1 + i * 6u + 1u);
-            uint b4 = cyfold::readU8RW(gScratch, s1 + i * 6u + 2u);
-            uint b5 = cyfold::readU8RW(gScratch, s1 + i * 6u + 3u);
-            uint b6 = cyfold::readU8RW(gScratch, s1 + i * 6u + 4u);
-            uint b7 = cyfold::readU8RW(gScratch, s1 + i * 6u + 5u);
-            gOutput.Store(dstBase + i * 8u + 0u, pack4Bytes(b0, b1, b2, b3));
-            gOutput.Store(dstBase + i * 8u + 4u, pack4Bytes(b4, b5, b6, b7));
+            uint e = stage4(s0 + i * 2u) & 0xFFFFu;
+            uint2 x = stage8(s1 + i * 6u);
+            gOutput.Store(dstBase + i * 8u + 0u, e | (x.x << 16u));
+            gOutput.Store(dstBase + i * 8u + 4u, (x.x >> 16u) | (x.y << 16u));
         }
     } else if (fmt == cyfold::gpu::kTexFmtBC5) {
+        // Block i = r0 r1 g0 g1 (stream 0) + 6 red index bytes (stream 1) + 6 green index bytes (stream 2).
         uint s0 = stage;
         uint s1 = stage + k * 4u;
         uint s2 = stage + k * 10u;
         for (uint i = tid; i < k; i += kGroupThreads) {
-            uint r0 = cyfold::readU8RW(gScratch, s0 + i * 4u + 0u);
-            uint r1 = cyfold::readU8RW(gScratch, s0 + i * 4u + 1u);
-            uint g0 = cyfold::readU8RW(gScratch, s0 + i * 4u + 2u);
-            uint g1 = cyfold::readU8RW(gScratch, s0 + i * 4u + 3u);
-
-            uint r2 = cyfold::readU8RW(gScratch, s1 + i * 6u + 0u);
-            uint r3 = cyfold::readU8RW(gScratch, s1 + i * 6u + 1u);
-            uint r4 = cyfold::readU8RW(gScratch, s1 + i * 6u + 2u);
-            uint r5 = cyfold::readU8RW(gScratch, s1 + i * 6u + 3u);
-            uint r6 = cyfold::readU8RW(gScratch, s1 + i * 6u + 4u);
-            uint r7 = cyfold::readU8RW(gScratch, s1 + i * 6u + 5u);
-
-            uint g2 = cyfold::readU8RW(gScratch, s2 + i * 6u + 0u);
-            uint g3 = cyfold::readU8RW(gScratch, s2 + i * 6u + 1u);
-            uint g4 = cyfold::readU8RW(gScratch, s2 + i * 6u + 2u);
-            uint g5 = cyfold::readU8RW(gScratch, s2 + i * 6u + 3u);
-            uint g6 = cyfold::readU8RW(gScratch, s2 + i * 6u + 4u);
-            uint g7 = cyfold::readU8RW(gScratch, s2 + i * 6u + 5u);
-
-            gOutput.Store(dstBase + i * 16u + 0u, pack4Bytes(r0, r1, r2, r3));
-            gOutput.Store(dstBase + i * 16u + 4u, pack4Bytes(r4, r5, r6, r7));
-            gOutput.Store(dstBase + i * 16u + 8u, pack4Bytes(g0, g1, g2, g3));
-            gOutput.Store(dstBase + i * 16u + 12u, pack4Bytes(g4, g5, g6, g7));
+            uint e = stage4(s0 + i * 4u);
+            uint2 r = stage8(s1 + i * 6u);
+            uint2 g = stage8(s2 + i * 6u);
+            gOutput.Store(dstBase + i * 16u + 0u, (e & 0xFFFFu) | (r.x << 16u));
+            gOutput.Store(dstBase + i * 16u + 4u, (r.x >> 16u) | (r.y << 16u));
+            gOutput.Store(dstBase + i * 16u + 8u, (e >> 16u) | (g.x << 16u));
+            gOutput.Store(dstBase + i * 16u + 12u, (g.x >> 16u) | (g.y << 16u));
         }
     } else if (fmt == cyfold::gpu::kTexFmtBC7) {
+        // Block i = 2 bytes (stream 0) + 4 bytes (stream 1) + 4 bytes (stream 2) + 6 bytes (stream 3).
         uint s0 = stage;
         uint s1 = stage + k * 2u;
         uint s2 = stage + k * 6u;
         uint s3 = stage + k * 10u;
         for (uint i = tid; i < k; i += kGroupThreads) {
-            uint b0 = cyfold::readU8RW(gScratch, s0 + i * 2u + 0u);
-            uint b1 = cyfold::readU8RW(gScratch, s0 + i * 2u + 1u);
-            uint b2 = cyfold::readU8RW(gScratch, s1 + i * 4u + 0u);
-            uint b3 = cyfold::readU8RW(gScratch, s1 + i * 4u + 1u);
-            uint b4 = cyfold::readU8RW(gScratch, s1 + i * 4u + 2u);
-            uint b5 = cyfold::readU8RW(gScratch, s1 + i * 4u + 3u);
-            uint b6 = cyfold::readU8RW(gScratch, s2 + i * 4u + 0u);
-            uint b7 = cyfold::readU8RW(gScratch, s2 + i * 4u + 1u);
-            uint b8 = cyfold::readU8RW(gScratch, s2 + i * 4u + 2u);
-            uint b9 = cyfold::readU8RW(gScratch, s2 + i * 4u + 3u);
-            uint b10 = cyfold::readU8RW(gScratch, s3 + i * 6u + 0u);
-            uint b11 = cyfold::readU8RW(gScratch, s3 + i * 6u + 1u);
-            uint b12 = cyfold::readU8RW(gScratch, s3 + i * 6u + 2u);
-            uint b13 = cyfold::readU8RW(gScratch, s3 + i * 6u + 3u);
-            uint b14 = cyfold::readU8RW(gScratch, s3 + i * 6u + 4u);
-            uint b15 = cyfold::readU8RW(gScratch, s3 + i * 6u + 5u);
-
-            gOutput.Store(dstBase + i * 16u + 0u, pack4Bytes(b0, b1, b2, b3));
-            gOutput.Store(dstBase + i * 16u + 4u, pack4Bytes(b4, b5, b6, b7));
-            gOutput.Store(dstBase + i * 16u + 8u, pack4Bytes(b8, b9, b10, b11));
-            gOutput.Store(dstBase + i * 16u + 12u, pack4Bytes(b12, b13, b14, b15));
+            uint h = stage4(s0 + i * 2u) & 0xFFFFu;
+            uint a = stage4(s1 + i * 4u);
+            uint b = stage4(s2 + i * 4u);
+            uint2 c = stage8(s3 + i * 6u);
+            gOutput.Store(dstBase + i * 16u + 0u, h | (a << 16u));
+            gOutput.Store(dstBase + i * 16u + 4u, (a >> 16u) | (b << 16u));
+            gOutput.Store(dstBase + i * 16u + 8u, (b >> 16u) | (c.x << 16u));
+            gOutput.Store(dstBase + i * 16u + 12u, (c.x >> 16u) | (c.y << 16u));
         }
     } else if (fmt == cyfold::gpu::kTexFmtASTC) {
+        // Block i = 4 bytes (stream 0) + 6 bytes (stream 1) + 6 bytes (stream 2).
         uint s0 = stage;
         uint s1 = stage + k * 4u;
         uint s2 = stage + k * 10u;
         for (uint i = tid; i < k; i += kGroupThreads) {
-            uint w0 = cyfold::readU32RW(gScratch, s0 + i * 4u);
-            uint b4 = cyfold::readU8RW(gScratch, s1 + i * 6u + 0u);
-            uint b5 = cyfold::readU8RW(gScratch, s1 + i * 6u + 1u);
-            uint b6 = cyfold::readU8RW(gScratch, s1 + i * 6u + 2u);
-            uint b7 = cyfold::readU8RW(gScratch, s1 + i * 6u + 3u);
-            uint b8 = cyfold::readU8RW(gScratch, s1 + i * 6u + 4u);
-            uint b9 = cyfold::readU8RW(gScratch, s1 + i * 6u + 5u);
-            uint b10 = cyfold::readU8RW(gScratch, s2 + i * 6u + 0u);
-            uint b11 = cyfold::readU8RW(gScratch, s2 + i * 6u + 1u);
-            uint b12 = cyfold::readU8RW(gScratch, s2 + i * 6u + 2u);
-            uint b13 = cyfold::readU8RW(gScratch, s2 + i * 6u + 3u);
-            uint b14 = cyfold::readU8RW(gScratch, s2 + i * 6u + 4u);
-            uint b15 = cyfold::readU8RW(gScratch, s2 + i * 6u + 5u);
-
+            uint w0 = stage4(s0 + i * 4u);
+            uint2 x = stage8(s1 + i * 6u);
+            uint2 y = stage8(s2 + i * 6u);
             gOutput.Store(dstBase + i * 16u + 0u, w0);
-            gOutput.Store(dstBase + i * 16u + 4u, pack4Bytes(b4, b5, b6, b7));
-            gOutput.Store(dstBase + i * 16u + 8u, pack4Bytes(b8, b9, b10, b11));
-            gOutput.Store(dstBase + i * 16u + 12u, pack4Bytes(b12, b13, b14, b15));
+            gOutput.Store(dstBase + i * 16u + 4u, x.x);
+            gOutput.Store(dstBase + i * 16u + 8u, (x.y & 0xFFFFu) | (y.x << 16u));
+            gOutput.Store(dstBase + i * 16u + 12u, (y.x >> 16u) | (y.y << 16u));
         }
     }
 

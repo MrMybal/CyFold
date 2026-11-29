@@ -118,6 +118,7 @@ struct VulkanRunner::Impl {
     std::array<VkPipeline, kGpuDecodeShaderCount> pipelines{};
     std::array<VkPipeline, kGpuDecodeShaderCount> pipelines256{}; // 256-thread parallel-layout variants
     uint32_t parallelWorkgroupSize = 0u;
+    uint32_t subgroupSize = 0u;
     VkPhysicalDeviceProperties deviceProps{};
     VkPhysicalDeviceMemoryProperties memProps{};
     VkDeviceSize maxMemoryAllocationSize = 0u;
@@ -569,6 +570,7 @@ Status VulkanRunner::initialize(const VulkanRunnerConfig& config) {
         return Status::error(ErrorCode::GpuError, "GPU compute limits too small for the CyFold decode shaders");
     }
     impl_->maxMemoryAllocationSize = props11.maxMemoryAllocationSize;
+    impl_->subgroupSize = props11.subgroupSize;
 
     VkPhysicalDeviceVulkan13Features sup13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     VkPhysicalDeviceVulkan12Features sup12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
@@ -834,6 +836,10 @@ uint32_t VulkanRunner::validationErrorCount() const noexcept {
 std::string VulkanRunner::deviceName() const {
     if (impl_ == nullptr || !impl_->initialized) return "";
     return std::string(impl_->deviceProps.deviceName);
+}
+
+uint32_t VulkanRunner::subgroupSize() const noexcept {
+    return isInitialized() ? impl_->subgroupSize : 0u;
 }
 
 uint32_t VulkanRunner::parallelWorkgroupSize() const noexcept {

@@ -24,6 +24,11 @@ classic shaders reject frames whose version byte is not 1 and the parallel ones 
 not 2 (error code 16). All shaders run on any subgroup size: subgroup operations are used when the
 subgroups are 32-lane warps, a groupshared fallback otherwise (verified on Mesa lavapipe, 8 lanes).
 
+The shaders are verified on NVIDIA (32-lane subgroups), AMD RDNA2 and Adreno 740 (64 lanes) and
+lavapipe (8 lanes). The Adreno 740 driver miscompiles strided byte reads of the form
+`base + i * stride + c`, which can return the previous word, so the Texture reassembly reads aligned
+words and shifts (see [ParallelLayout.md](ParallelLayout.md), section 9).
+
 Without `slangc`, configure with `-DCYFOLD_PREBUILT_SHADER_DIR=<dir>` to reuse `Decode*.cs.spv`
 compiled elsewhere (SPIR-V does not depend on the host).
 

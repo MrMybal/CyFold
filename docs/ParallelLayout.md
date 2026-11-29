@@ -378,8 +378,21 @@ taken from the middle of the corpus. Classic rows are unchanged. CPU multi-threa
   (the tests use 0 = disabled for those corpora).
 * **CPU decode** of the parallel layout runs at the classic speed (same copy primitives). It is not
   faster: the layout targets the GPU.
-* **Hardware coverage:** NVIDIA Ampere (RTX 3090) and llvmpipe (8 lanes). AMD wave64 and Intel /
-  mobile GPUs take the fallback path but were not run.
+* **Hardware coverage:** all GPU suites (classic and parallel shaders, 128 and 256 threads) pass on:
+
+  | GPU | Subgroup size | Path |
+  |---|---|---|
+  | NVIDIA RTX 3090 (Ampere) | 32 | subgroup shuffles |
+  | AMD Radeon iGPU (RDNA2, Ryzen 7900X) | 64 | groupshared fallback |
+  | Qualcomm Adreno 740 (Meta Quest 3, Android 14) | 64 | groupshared fallback |
+  | Mesa llvmpipe / lavapipe | 8 | groupshared fallback |
+
+  Intel GPUs were not run.
+* **Adreno driver workaround:** the Adreno 740 driver miscompiles byte reads at addresses of the form
+  `base + i * stride + c` (e.g. `cyfold::readU8RW`). It folds `((x + c) >> 2)` into `(x >> 2) + (c >> 2)`,
+  which is wrong whenever the addition carries into bit 2, so the byte is taken from the previous word.
+  The Texture reassembly (classic and parallel) therefore reads every record with aligned word loads
+  only and extracts the bytes with shifts. Keep that pattern for new strided byte reads.
 
 ## 10. Reproducing
 

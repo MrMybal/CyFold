@@ -63,6 +63,8 @@ public:
     [[nodiscard]] std::vector<std::string> validationMessages() const;
     // Workgroup size used for the parallel-layout shaders (128 or 256; 0 before initialisation).
     [[nodiscard]] uint32_t parallelWorkgroupSize() const noexcept;
+    // Device subgroup size (VkPhysicalDeviceVulkan11Properties::subgroupSize; 0 before initialisation).
+    [[nodiscard]] uint32_t subgroupSize() const noexcept;
 
     // Decompresses a .cyfold frame directly on GPU (VRAM) and reads back the exact output bytes.
     // Honours DecodeLimits (including block / frame XXH64 verification, done on the host after

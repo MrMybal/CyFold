@@ -421,11 +421,13 @@ void runSuite(cyfold::gpu::VulkanRunner& runner, int fuzzScale) {
                 o.structuredStride = 2u;
                 verify(runner, "Structured" + b + l + " u16 s2", u16, o);
             }
-            for (cyfold::TextureFormat f : {cyfold::TextureFormat::BC1, cyfold::TextureFormat::BC7}) {
+            for (cyfold::TextureFormat f : {cyfold::TextureFormat::BC1, cyfold::TextureFormat::BC4,
+                                            cyfold::TextureFormat::BC5, cyfold::TextureFormat::BC7,
+                                            cyfold::TextureFormat::ASTC}) {
                 auto o = par(cyfold::Profile::Texture, bs, lv);
                 o.textureFormat = f;
                 verify(runner, "Texture" + b + l + " " + std::string(cyfold::textureFormatName(f)),
-                       f == cyfold::TextureFormat::BC1 ? bc1 : bc7, o);
+                       cyfold::textureBlockBytes(f) == 8u ? bc1 : bc7, o);
             }
         }
         for (cyfold::Profile p : {cyfold::Profile::Fast, cyfold::Profile::Balanced, cyfold::Profile::Structured}) {
@@ -521,8 +523,8 @@ int main() {
             return 1;
         }
         CHECK(runner.parallelWorkgroupSize() == wg);
-        std::cout << "[INFO] Vulkan GPU: " << runner.deviceName() << " | parallel workgroup = "
-                  << runner.parallelWorkgroupSize() << " threads\n";
+        std::cout << "[INFO] Vulkan GPU: " << runner.deviceName() << " | subgroup size = " << runner.subgroupSize()
+                  << " | parallel workgroup = " << runner.parallelWorkgroupSize() << " threads\n";
         runSuite(runner, wg == cyfold::kGpuParallelWorkgroupSize ? 4 : 2);
 
         CHECK(!runner.deviceLost());

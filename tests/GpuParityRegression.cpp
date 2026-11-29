@@ -341,7 +341,7 @@ int main() {
         return 1;
     }
 
-    std::cout << "[INFO] Vulkan GPU: " << runner.deviceName()
+    std::cout << "[INFO] Vulkan GPU: " << runner.deviceName() << " | subgroup size = " << runner.subgroupSize()
               << " | validationLayersActive=" << (runner.validationLayersActive() ? "ON" : "OFF") << "\n";
 
     // 1. StoredRaw + Fast (multi-block + non-multiple tail + incompressible random)

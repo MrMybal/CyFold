@@ -14,6 +14,7 @@ Les trames au layout classique (par défaut) sont écrites octet pour octet comm
   Sur une RTX 3090, une requête de 1 Mio (blocs de 64 Kio) se décompresse désormais en 0,7 à 2,0 ms pour tous les profils, 4,4 à 7,2 fois plus vite qu’avec le layout classique. Structured passe de 4,6 à 1,2 ms sur une cible de rendu en demi-flottants, et les blocs Structured de 256 Kio deviennent 2,5 à 4 fois plus rapides. Le format est inchangé.
 - Les shaders GPU fonctionnent avec toute taille de sous-groupe (repli en mémoire partagée quand les sous-groupes ne sont pas des warps de 32 voies) ; shaders classiques et parallèles vérifiés sur Mesa lavapipe (sous-groupes de 8 voies) et sur une RTX 3090.
 - `VulkanRunnerConfig::benchmarkRepeats` répète les dispatches dans une même soumission pour des mesures stables ; l’option CMake `CYFOLD_PREBUILT_SHADER_DIR` réutilise des SPIR-V précompilés quand `slangc` est absent.
+- Corrigé : décompression GPU Texture BC4 / BC5 / BC7 / ASTC sur Adreno 740 (Meta Quest 3), layouts classique et parallèle : le pilote compilait mal les lectures d’octets à pas fixe dans le tampon intermédiaire ; le réassemblage n’utilise plus que des lectures de mots alignés. Les suites GPU passent sur NVIDIA RTX 3090, iGPU AMD RDNA2, Adreno 740 et lavapipe ; `VulkanRunner::subgroupSize()` indique la taille de sous-groupe du périphérique.
 - Corrigé : compilation GCC Debug avec `-Werror` (intrinsèques gather AVX-512, avertissements de la suite de mesures).
 
 ## 0.2.0 (2026-11-28)
