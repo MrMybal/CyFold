@@ -136,7 +136,9 @@ bool warpsAreSubgroups(uint tid) {
                 WaveActiveAllTrue(WaveGetLaneIndex() == (tid & 31u));
     if (tid == 0u) s_flag = 1u;
     GroupMemoryBarrierWithGroupSync();
-    if (!mine) s_flag = 0u;
+    // Several threads may clear the flag: atomic, since concurrent plain stores (even of one value)
+    // are a data race under the Vulkan memory model.
+    if (!mine) InterlockedAnd(s_flag, 0u);
     GroupMemoryBarrierWithGroupSync();
     bool r = s_flag != 0u;
     GroupMemoryBarrierWithGroupSync();
@@ -440,7 +442,10 @@ void resolveChunk(LzStreams s, uint chunkOut0, uint chunkOutEnd, uint chunkToken
                 storeEntries(0u, j * kThreads + tid, e[j]);
             }
         }
-        if (pending) s_pendStamp[0] = stamp;
+        // Any number of threads publish the same stamp: atomic store (plain concurrent stores of one
+        // value are still a data race under the Vulkan memory model).
+        uint prevStamp;
+        if (pending) InterlockedExchange(s_pendStamp[0], stamp, prevStamp);
         GroupMemoryBarrierWithGroupSync();
 
         if (s_pendStamp[0] == stamp) {
@@ -457,7 +462,7 @@ void resolveChunk(LzStreams s, uint chunkOut0, uint chunkOutEnd, uint chunkToken
                         storeEntries(r & 1u, j * kThreads + tid, e[j]);
                     }
                 }
-                if (still) s_pendStamp[r & 1u] = stamp + r;
+                if (still) InterlockedExchange(s_pendStamp[r & 1u], stamp + r, prevStamp);
                 GroupMemoryBarrierWithGroupSync();
                 if (s_pendStamp[r & 1u] != stamp + r) break;
             }

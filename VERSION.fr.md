@@ -16,6 +16,7 @@ Les trames au layout classique (par défaut) sont écrites octet pour octet comm
 - `VulkanRunnerConfig::benchmarkRepeats` répète les dispatches dans une même soumission pour des mesures stables ; l’option CMake `CYFOLD_PREBUILT_SHADER_DIR` réutilise des SPIR-V précompilés quand `slangc` est absent.
 - Corrigé : décompression GPU Texture BC4 / BC5 / BC7 / ASTC sur Adreno 740 (Meta Quest 3), layouts classique et parallèle : le pilote compilait mal les lectures d’octets à pas fixe dans le tampon intermédiaire ; le réassemblage n’utilise plus que des lectures de mots alignés. Les suites GPU passent sur NVIDIA RTX 3090, iGPU AMD RDNA2, Adreno 740 et lavapipe ; `VulkanRunner::subgroupSize()` indique la taille de sous-groupe du périphérique.
 - Corrigé : compilation GCC Debug avec `-Werror` (intrinsèques gather AVX-512, avertissements de la suite de mesures).
+- Corrigé : course de données dans les décodeurs GPU du layout parallèle. Plusieurs fils écrivaient la même valeur dans un même indicateur en mémoire partagée (`s_pendStamp`, indicateur de disposition des sous-groupes), ce qui est un comportement indéfini selon le modèle mémoire Vulkan ; ces écritures sont désormais atomiques, sans coût mesurable. Trouvé par le détecteur de courses de la validation assistée par GPU ; les deux suites GPU passent la couche de validation Khronos (de base, synchronisation, assistée par GPU) avec 0 erreur sur RTX 3090 et AMD RDNA2.
 
 ## 0.2.0 (2026-11-28)
 

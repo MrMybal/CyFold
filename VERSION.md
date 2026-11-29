@@ -16,6 +16,7 @@ Classic-layout frames (the default) are written byte for byte as in 0.2.0 and st
 - `VulkanRunnerConfig::benchmarkRepeats` repeats the dispatches in one submission for stable timings; CMake `CYFOLD_PREBUILT_SHADER_DIR` reuses prebuilt SPIR-V when `slangc` is unavailable.
 - Fixed: Texture GPU decode of BC4 / BC5 / BC7 / ASTC on Adreno 740 (Meta Quest 3), classic and parallel layouts: the driver miscompiled strided byte reads of the stage buffer; the reassembly now uses aligned word loads only. GPU suites pass on NVIDIA RTX 3090, AMD RDNA2 iGPU, Adreno 740 and lavapipe; `VulkanRunner::subgroupSize()` reports the device subgroup size.
 - Fixed: GCC Debug builds with `-Werror` (AVX-512 gather intrinsics, measurement suite warnings).
+- Fixed: data race in the parallel-layout GPU decoders. Several threads stored the same value to one groupshared flag (`s_pendStamp`, subgroup-layout flag), which is undefined behaviour under the Vulkan memory model; these stores are now atomic, at no measurable cost. Found by the GPU-assisted validation race detector; both GPU suites now pass the Khronos validation layer (core, synchronization, GPU-assisted) with 0 errors on RTX 3090 and AMD RDNA2.
 
 ## 0.2.0 (2026-11-28)
 

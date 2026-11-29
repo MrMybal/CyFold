@@ -393,6 +393,20 @@ taken from the middle of the corpus. Classic rows are unchanged. CPU multi-threa
   which is wrong whenever the addition carries into bit 2, so the byte is taken from the previous word.
   The Texture reassembly (classic and parallel) therefore reads every record with aligned word loads
   only and extracts the bytes with shifts. Keep that pattern for new strided byte reads.
+* **Shared flags are written atomically:** several threads may publish the same value to one
+  groupshared word (`s_pendStamp`, the `warpsAreSubgroups` flag). Plain concurrent stores, even of
+  an identical value, are a data race under the Vulkan memory model (undefined behaviour), so these
+  writes use `InterlockedExchange` / `InterlockedAnd`. The GPU-assisted validation race detector
+  found the original plain stores; the change has no measurable cost (RTX 3090, Fast and Balanced).
+  Keep any new "any thread sets the flag" pattern atomic.
+* **Vulkan validation:** both GPU suites pass with `VK_LAYER_KHRONOS_validation` (1.4.367) with 0
+  errors under core validation, synchronization validation and GPU-assisted validation (descriptor,
+  buffer-address and shader-sanitizer instrumentation) on the RTX 3090 and the AMD iGPU, plus the
+  shared-memory data-race detector on the AMD iGPU (groupshared fallback path). On the RTX 3090 the
+  race detector's own instrumentation hangs every parallel dispatch (`VK_ERROR_DEVICE_LOST`, even
+  for one 16 KiB block that normally decodes in 0.3 ms), while all other GPU-AV checks pass: disable
+  it there with `VK_KHRONOS_VALIDATION_GPUAV_SHARED_MEMORY_DATA_RACE=false`. Best-practices mode only
+  reports small dedicated buffer allocations (the runner's grow-only buffer cache, one-time cost).
 
 ## 10. Reproducing
 
