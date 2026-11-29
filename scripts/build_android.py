@@ -31,6 +31,9 @@ def main() -> int:
     parser.add_argument("--run-on-device", action="store_true",
                         help="Push the tests to the connected adb device (/data/local/tmp) and run them (implies --tests)")
     parser.add_argument("--adb", default=shutil.which("adb") or "adb", help="adb executable")
+    parser.add_argument("--gpu-shaders", default="",
+                        help="Directory with prebuilt Decode*.cs.spv (e.g. from a Windows build with slangc): "
+                             "also builds the Vulkan GPU tests, pushes the shaders and runs them on the device GPU")
     args = parser.parse_args()
 
     if not args.ndk:
@@ -42,6 +45,10 @@ def main() -> int:
         print(f"Error: Android toolchain not found at {toolchain}", file=sys.stderr)
         return 1
 
+    remote_dir = "/data/local/tmp/cyfold_tests"
+    remote_spv = f"{remote_dir}/spv"
+    if args.gpu_shaders:
+        args.run_on_device = True
     if args.run_on_device:
         args.tests = True
 
@@ -60,7 +67,9 @@ def main() -> int:
         f"-DANDROID_PLATFORM={args.platform}",
         "-DCMAKE_BUILD_TYPE=Release",
         f"-DCYFOLD_BUILD_TESTS={'ON' if args.tests else 'OFF'}",
-        "-DCYFOLD_BUILD_GPU_TESTS=OFF",
+        # GPU tests load SPIR-V from a path baked in at build time: point it at the device copy.
+        f"-DCYFOLD_BUILD_GPU_TESTS={'ON' if args.gpu_shaders else 'OFF'}",
+        f"-DCYFOLD_PREBUILT_SHADER_DIR={remote_spv if args.gpu_shaders else ''}",
         "-DCYFOLD_BUILD_CYKIVE_BRIDGE=OFF",
     ]
     subprocess.run(cmd, cwd=ROOT, check=True)
@@ -73,8 +82,15 @@ def main() -> int:
         if not tests:
             print("Error: no test executables found", file=sys.stderr)
             return 1
-        remote_dir = "/data/local/tmp/cyfold_tests"
-        subprocess.run([args.adb, "shell", "mkdir", "-p", remote_dir], check=True)
+        subprocess.run([args.adb, "shell", "mkdir", "-p", remote_spv], check=True)
+        if args.gpu_shaders:
+            spvs = sorted(Path(args.gpu_shaders).glob("*.spv"))
+            if not spvs:
+                print(f"Error: no .spv files in {args.gpu_shaders}", file=sys.stderr)
+                return 1
+            for spv in spvs:
+                subprocess.run([args.adb, "push", str(spv), f"{remote_spv}/{spv.name}"], check=True,
+                               stdout=subprocess.DEVNULL)
         failures = 0
         for exe in tests:
             remote = f"{remote_dir}/{exe.name}"

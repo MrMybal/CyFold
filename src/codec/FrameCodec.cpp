@@ -163,7 +163,8 @@ Status encodeBlock(
         }
         case Profile::Auto: {
             // Candidates (deterministic, level-dependent effort): Fast, Balanced (level >= 3) and
-            // Structured with automatic filters (level >= 2; strides 2/4/8 from level 6).
+            // Structured with automatic filters (level >= 2): levels 2..5 encode the single stride
+            // the O(n) estimator ranks best among 2/4/8; level >= 6 fully encodes all three.
             struct Candidate {
                 std::vector<uint8_t> payload;
                 BlockCodecMode mode = BlockCodecMode::StoredRaw;
@@ -195,10 +196,10 @@ Status encodeBlock(
                 offer(std::move(c));
             }
             if (options.level >= 2u) {
-                const uint8_t strides4[] = {4u};
+                const uint8_t estimated[] = {estimateBestStructuredStride(input)};
                 const uint8_t strides248[] = {2u, 4u, 8u};
                 const std::span<const uint8_t> strides =
-                    options.level >= 6u ? std::span<const uint8_t>(strides248) : std::span<const uint8_t>(strides4);
+                    options.level >= 6u ? std::span<const uint8_t>(strides248) : std::span<const uint8_t>(estimated);
                 for (uint8_t stride : strides) {
                     CompressOptions so = options;
                     so.structuredStride = stride;

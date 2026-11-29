@@ -514,6 +514,37 @@ Status bitPackRleDecode(
     return Status::ok();
 }
 
+uint8_t estimateBestStructuredStride(std::span<const uint8_t> input) {
+    // Same candidate filters as the Auto filter search below; ties keep the earlier stride (4 first:
+    // the most common element width for float32 / uint32 game data).
+    const uint8_t strides[] = {4u, 2u, 8u};
+    uint8_t bestStride = 4u;
+    double bestEstimate = 0.0;
+    bool hasBest = false;
+    std::vector<uint8_t> filtered;
+    for (uint8_t stride : strides) {
+        uint8_t masks[5] = {
+            static_cast<uint8_t>(gpu::kStructuredFilterByteShuffle),
+            static_cast<uint8_t>(gpu::kStructuredFilterDeltaZigZag | gpu::kStructuredFilterByteShuffle),
+            0u, 0u, 0u};
+        size_t maskCount = 2u; // mask 0 (no filter) does not depend on the stride
+        if (stride == 2u || stride == 4u) {
+            masks[maskCount++] = static_cast<uint8_t>(gpu::kStructuredFilterDeltaZigZag | gpu::kStructuredFilterBitPackRle);
+            masks[maskCount++] = static_cast<uint8_t>(gpu::kStructuredFilterBitPackRle);
+        }
+        for (size_t m = 0u; m < maskCount; ++m) {
+            (void)applyForwardFilters(input, masks[m], stride, filtered);
+            const double est = estimateCompressedBytesFast(filtered);
+            if (!hasBest || est < bestEstimate) {
+                bestEstimate = est;
+                bestStride = stride;
+                hasBest = true;
+            }
+        }
+    }
+    return bestStride;
+}
+
 Status encodeStructuredBlock(
     std::span<const uint8_t> input,
     const CompressOptions& options,
