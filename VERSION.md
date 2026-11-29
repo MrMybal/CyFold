@@ -10,7 +10,7 @@ Classic-layout frames (the default) are written byte for byte as in 0.2.0 and st
   - the four rANS streams of a Balanced block are decoded concurrently (one warp each) with workgroup-parallel table builds;
   - Structured BitPackRle and DeltaZigZag inverse filters run on the whole workgroup;
   - every parallel shader also has a 256-thread variant, used automatically where `maxComputeWorkGroupInvocations >= 256` (`VulkanRunnerConfig::parallelWorkgroupSize`, `GpuPlanOptions::parallelWorkgroupSize` and `GpuDispatch::workgroupSize` force or carry the choice).
-  
+
   On an RTX 3090, a 1 MiB request (64 KiB blocks) now decodes in 0.7–2.0 ms on every profile, 4.4–7.2× faster than the classic layout. Structured goes from 4.6 to 1.2 ms on a half-float render target, and 256 KiB Structured blocks become 2.5–4× faster. The format is unchanged.
 - GPU shaders run on any subgroup size (groupshared fallback when subgroups are not 32-lane warps); classic and parallel shaders verified on Mesa lavapipe (8-lane subgroups) as well as on an RTX 3090.
 - `VulkanRunnerConfig::benchmarkRepeats` repeats the dispatches in one submission for stable timings; CMake `CYFOLD_PREBUILT_SHADER_DIR` reuses prebuilt SPIR-V when `slangc` is unavailable.

@@ -10,7 +10,7 @@ Les trames au layout classique (par défaut) sont écrites octet pour octet comm
   - les quatre flux rANS d’un bloc Balanced sont décodés en même temps (un warp chacun), avec construction des tables par tout le groupe de travail ;
   - les filtres inverses BitPackRle et DeltaZigZag de Structured s’exécutent sur tout le groupe de travail ;
   - chaque shader parallèle existe aussi en variante à 256 fils, utilisée automatiquement quand `maxComputeWorkGroupInvocations >= 256` (`VulkanRunnerConfig::parallelWorkgroupSize`, `GpuPlanOptions::parallelWorkgroupSize` et `GpuDispatch::workgroupSize` imposent ou transmettent ce choix).
-  
+
   Sur une RTX 3090, une requête de 1 Mio (blocs de 64 Kio) se décompresse désormais en 0,7 à 2,0 ms pour tous les profils, 4,4 à 7,2 fois plus vite qu’avec le layout classique. Structured passe de 4,6 à 1,2 ms sur une cible de rendu en demi-flottants, et les blocs Structured de 256 Kio deviennent 2,5 à 4 fois plus rapides. Le format est inchangé.
 - Les shaders GPU fonctionnent avec toute taille de sous-groupe (repli en mémoire partagée quand les sous-groupes ne sont pas des warps de 32 voies) ; shaders classiques et parallèles vérifiés sur Mesa lavapipe (sous-groupes de 8 voies) et sur une RTX 3090.
 - `VulkanRunnerConfig::benchmarkRepeats` répète les dispatches dans une même soumission pour des mesures stables ; l’option CMake `CYFOLD_PREBUILT_SHADER_DIR` réutilise des SPIR-V précompilés quand `slangc` est absent.
