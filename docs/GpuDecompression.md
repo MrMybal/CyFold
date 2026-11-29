@@ -7,8 +7,11 @@ CyFold decodes `.cyfold` frames directly in VRAM. Classic-layout frames use 4 Sl
 - `shaders/cyfold/DecodeTexture.slang` (`csDecodeTexture`)
 
 Parallel-layout frames (`FrameLayout::Parallel`, container version 2, see [ParallelLayout.md](ParallelLayout.md))
-use four more shaders, all `[numthreads(128, 1, 1)]` with the same descriptor layout and the shared
-engine `shaders/cyfold/ParallelLzEngine.slang` (~21 KiB groupshared):
+use four more shaders with the same descriptor layout and the shared engine
+`shaders/cyfold/ParallelLzEngine.slang` (≤ 26.1 KiB groupshared). Each is compiled for 128 threads
+(`Decode*.cs.spv`) and for 256 threads (`Decode*256.cs.spv`). `VulkanRunner` uses 256 when the
+device allows it (`VulkanRunnerConfig::parallelWorkgroupSize` forces either); plans carry the size in
+`GpuPlanOptions::parallelWorkgroupSize` / `GpuDispatch::workgroupSize`:
 - `DecodeParallelFast.slang` (`csDecodeParallelFast`): StoredRaw + Fast, no scratch.
 - `DecodeParallelBalanced.slang` (`csDecodeParallelBalanced`).
 - `DecodeParallelStructured.slang` / `DecodeParallelTexture.slang` (`csDecodeParallelStructured` /

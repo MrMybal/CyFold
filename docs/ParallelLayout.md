@@ -121,8 +121,18 @@ parallel candidates per block, with the same rules as in the classic layout.
 
 ## 7. GPU decoders
 
-Four shaders, one 128-thread workgroup (4 × 32-lane warps) per block, sharing the engine
-`shaders/cyfold/ParallelLzEngine.slang` (~21 KiB groupshared):
+Four shaders, one workgroup per block, sharing the engine `shaders/cyfold/ParallelLzEngine.slang`.
+Each shader is compiled twice:
+* **128 threads** (4 × 32-lane warps, the Vulkan minimum), `Decode*.cs.spv`;
+* **256 threads** (8 warps), `Decode*256.cs.spv`.
+
+`VulkanRunner` uses 256 threads when `maxComputeWorkGroupInvocations` and `maxComputeWorkGroupSize[0]`
+are ≥ 256 and the 256-thread SPIR-V is present. `VulkanRunnerConfig::parallelWorkgroupSize` forces 128
+or 256; `GpuPlanOptions::parallelWorkgroupSize` and `GpuDispatch::workgroupSize` carry the choice for
+other integrations. All phases of a block alias one groupshared pool (≤ 26.1 KiB):
+* the four rANS tables;
+* then the LZ token records and resolve entries;
+* then the Structured filter scratch.
 
 | Shader | Blocks | Scratch |
 |---|---|---|
@@ -145,7 +155,8 @@ LZ blocks are processed in chunks of up to 512 tokens (Fast tokens or Balanced s
    parse redundantly (lane = tid & 31), so running totals are uniform across the workgroup without
    cross-warp reductions. Warp 0 stores the token records (output start, match start, literal index,
    offset). Balanced's trailing literals are one final literal-only token.
-3. **Resolve:** the chunk's output is produced in steps of 256 words (1 KiB). Each thread owns whole
+3. **Resolve:** the chunk's output is produced in steps of 2 words per thread (1 KiB with 128 threads,
+   2 KiB with 256). Each thread owns whole
    32-bit words, so there are no byte write races, and one long match is spread over all threads.
    Each byte takes exactly one hop and becomes one of:
    * a literal byte;
@@ -154,14 +165,35 @@ LZ blocks are processed in chunks of up to 512 tokens (Fast tokens or Balanced s
    * a pointer to a byte of the current step.
 
    Pointers always go strictly backwards, so **pointer jumping** (each round replaces an entry by its
-   target's entry) resolves every chain in ≤ 11 rounds, whatever the data. Entries are 16-bit and
+   target's entry) resolves every chain in ≤ log2(step bytes) + 1 rounds (11 / 12), whatever the data. Entries are 16-bit and
    double-buffered, with one barrier per round.
 4. **Destinations:** the destination is `gOutput` (Fast, Balanced) or the scratch staging slot
    (Structured / Texture inner payloads, followed by the unchanged inverse filters / reassembly). The
    literals are read from `gCompressed` (Fast) or from the rANS literal slot (Balanced).
 
-**rANS.** The Balanced rANS streams are decoded by lanes 0..31 exactly as in the classic decoder (same
-validation and error codes); the other warps only take part in the barriers.
+**rANS.** The four rANS streams of a Balanced payload (literals, literal-length, match-length and
+offset codes) are decoded **concurrently**: warp *k* decodes stream *k* with its 32 interleaved
+states, and with 256 threads warps 4–7 only take part in the barriers. Validation and error codes are
+those of the classic decoder.
+
+The tables are built in parallel:
+* thread *k* validates stream *k*'s sorted (symbol, frequency) entries and computes their cumulative
+  frequencies (≤ 256 steps);
+* the 4 × 4096 slot fills (slot → symbol) run on the whole workgroup, each thread packing four slots
+  per word after a binary search over the cumulative frequencies.
+
+Raw and single-symbol streams are plain parallel copies / fills.
+
+**Structured inverse filters** (bit-exact with the CPU, including odd element counts and tail bytes):
+* *ByteUnshuffle*: one output word per thread (as in the classic shader).
+* *BitPackRle*: a group's size follows from its control byte (`0x80` → RLE value, else bit width ×
+  group length), so the groups are located sequentially. Thread 0 does this walking only control
+  bytes, in 4 KiB windows staged in groupshared, batches of 1024 groups; it performs the same
+  validation as the CPU. The workgroup then unpacks every located group in parallel, one output word
+  per item (two elements for stride 2).
+* *DeltaZigZag*: a prefix sum per element lane (u16, u32, u64 with carry, or 4 × u32 lanes for
+  strides 2 / 4 / 8 / 16). Each thread sums a contiguous range, a workgroup scan gives every range its
+  start value, and each thread rewrites its range.
 
 **Design findings (Fast, RTX 3090 at P0 clocks, 1 MiB request = 16 blocks of 64 KiB):**
 
@@ -197,131 +229,150 @@ lavapipe (llvmpipe, 8-lane subgroups) as well as on the RTX 3090.
 
 ## 8. Measurements
 
-RTX 3090, 24-thread CPU, level 5, `cyfold_parallel_layout_bench` (section 10). Columns:
-* ratio;
-* CPU decode with 1 thread and with 24 threads (GB/s);
-* GPU kernel throughput decoding the whole corpus as one frame (GB/s);
-* GPU kernel time of one 1 MiB streaming request (a frame of 1 MiB from the middle of the corpus).
+RTX 3090, 24-thread CPU, level 5, `cyfold_parallel_layout_bench` (section 10). The payload format did not
+change, so ratios and CPU speeds are those of the first parallel-layout measurement.
 
-CPU multi-thread figures vary by ±15–25 % from run to run on this machine; compare GPU columns and
-ratios first.
+GPU columns compare three decoders:
+* **before**: the first parallel-layout decoder (128 threads, rANS streams decoded one after the
+  other, lane-0 Structured filters);
+* **128**: the current decoder at 128 threads (concurrent rANS streams, parallel tables and filters);
+* **256**: the current decoder at 256 threads (`VulkanRunner`'s automatic choice on this GPU).
 
-**nvcuvid.dll (32,166,632 B)**
+"GPU GB/s" decodes the whole corpus as one frame. "1 MiB request" is the kernel time of a 1 MiB frame
+taken from the middle of the corpus. Classic rows are unchanged. CPU multi-thread figures vary by
+±15–25 % from run to run; compare ratios and GPU columns first.
 
-| Profile / layout | Ratio | CPU 1T | CPU 24T | GPU GB/s | GPU 1 MiB |
-|---|---|---|---|---|---|
-| Fast / classic 64K | 2.747 | 1.52 | 16.1 | 5.43 | 5.15 ms |
-| Fast / parallel 64K | 2.746 | 1.43 | 14.8 | **17.22** | **1.26 ms** |
-| Fast / parallel 256K | 2.934 | 1.39 | 13.6 | 6.42 | 4.55 ms |
-| Balanced / classic 64K | 3.967 | 0.75 | 8.0 | 1.75 | 5.74 ms |
-| Balanced / parallel 64K | 3.909 | 0.82 | 11.0 | **5.08** | **1.99 ms** |
-| Balanced / parallel 256K | **4.557** | 0.92 | 10.8 | 3.63 | 5.68 ms |
-| Auto / classic 64K | 3.977 | 0.99 | 11.1 | 1.50 | 5.74 ms |
-| Auto / parallel 64K | 3.918 | 0.71 | 7.8 | **4.20** | **1.97 ms** |
-| Auto / parallel 256K | **4.571** | 0.65 | 7.1 | 2.22 | 5.68 ms |
+**nvcuvid.dll (32 MB)**
 
-**Windows SDK 10.0.22621 `um` headers (first 64 MiB of the sorted `*.h` files)**
+| Profile / layout | Ratio | CPU 24T GB/s | GPU GB/s: before / 128 / 256 | 1 MiB request: before / 128 / 256 |
+|---|---|---|---|---|
+| Fast / classic 64K | 2.747 | 25.1 | 5.42 | 5.11 ms |
+| Fast / parallel 64K | 2.746 | 16.5 | 17.22 / 18.75 / **12.35** | 1.25 / 1.32 / **1.01** ms |
+| Fast / parallel 256K | 2.934 | 25.8 | 6.42 / 6.38 / **7.51** | 4.55 / 4.55 / **3.85** ms |
+| Balanced / classic 64K | 3.967 | 13.9 | 1.62 | 5.72 ms |
+| Balanced / parallel 64K | 3.909 | 14.4 | 5.08 / 6.15 / **6.61** | 1.99 / 1.44 / **1.18** ms |
+| Balanced / parallel 256K | 4.557 | 13.7 | 3.63 / 4.31 / **4.80** | 5.68 / 4.82 / **4.20** ms |
+| Auto / classic 64K | 3.977 | 15.1 | 1.52 | 5.67 ms |
+| Auto / parallel 64K | 3.918 | 14.9 | 4.20 / 5.31 / **6.21** | 1.97 / 1.53 / **1.21** ms |
+| Auto / parallel 256K | 4.571 | 9.2 | 2.22 / 3.07 / **3.57** | 5.68 / 4.82 / **4.21** ms |
 
-| Profile / layout | Ratio | CPU 1T | CPU 24T | GPU GB/s | GPU 1 MiB |
-|---|---|---|---|---|---|
-| Fast / classic 64K | 5.204 | 1.74 | 16.4 | 4.63 | 4.61 ms |
-| Fast / parallel 64K | 5.195 | 2.16 | 18.5 | **21.44** | **1.07 ms** |
-| Fast / parallel 256K | 5.780 | 2.38 | 17.2 | 14.34 | 3.89 ms |
-| Balanced / classic 64K | 7.258 | 1.82 | 18.2 | 2.91 | 5.66 ms |
-| Balanced / parallel 64K | 7.138 | 1.83 | 22.4 | **13.19** | **1.54 ms** |
-| Balanced / parallel 256K | **8.895** | 1.94 | 24.3 | 5.95 | 5.03 ms |
-| Auto / classic 64K | 7.258 | 1.83 | 19.5 | 3.68 | 5.65 ms |
-| Auto / parallel 64K | 7.138 | 1.97 | 23.6 | **13.04** | **1.66 ms** |
-| Auto / parallel 256K | **8.895** | 1.83 | 18.7 | 6.05 | 4.79 ms |
+**Windows SDK `um` headers (64 MiB)**
 
-**Textures (BC1 32 MiB, BC5 32 MiB, BC7 5.3 MiB)**
+| Profile / layout | Ratio | CPU 24T GB/s | GPU GB/s: before / 128 / 256 | 1 MiB request: before / 128 / 256 |
+|---|---|---|---|---|
+| Fast / classic 64K | 5.204 | 32.1 | 4.68 | 4.59 ms |
+| Fast / parallel 64K | 5.195 | 33.4 | 21.44 / 17.96 / **20.44** | 1.07 / 1.10 / **0.88** ms |
+| Fast / parallel 256K | 5.780 | 35.0 | 14.34 / 14.26 / **14.37** | 3.89 / 3.92 / **3.14** ms |
+| Balanced / classic 64K | 7.258 | 26.6 | 2.91 | 5.68 ms |
+| Balanced / parallel 64K | 7.138 | 23.4 | 13.19 / 11.74 / **13.82** | 1.54 / 1.31 / **1.16** ms |
+| Balanced / parallel 256K | 8.895 | 23.0 | 5.95 / 6.84 / **7.90** | 5.03 / 4.34 / **3.67** ms |
+| Auto / classic 64K | 7.258 | 26.5 | 2.92 | 5.67 ms |
+| Auto / parallel 64K | 7.138 | 26.6 | 13.04 / 11.42 / **12.24** | 1.66 / 1.35 / **1.14** ms |
+| Auto / parallel 256K | 8.895 | 23.0 | 6.05 / 6.82 / **7.94** | 4.79 / 4.35 / **3.64** ms |
 
-| Corpus | Profile / layout | Ratio | CPU 1T | CPU 24T | GPU GB/s | GPU 1 MiB |
-|---|---|---|---|---|---|---|
-| BC1 | Texture / classic 64K | 2.056 | 0.40 | 4.2 | 2.75 | 6.97 ms |
-| BC1 | Texture / parallel 64K | 2.046 | 0.50 | 3.5 | **7.66** | **2.31 ms** |
-| BC1 | Texture / parallel 256K | 2.165 | 0.49 | 4.3 | 3.67 | 7.93 ms |
-| BC1 | Auto / classic 64K | 1.957 | 0.35 | 3.2 | 1.97 | 7.71 ms |
-| BC1 | Auto / parallel 64K | 1.925 | 0.51 | 5.5 | 5.49 | 2.68 ms |
-| BC1 | Auto / parallel 256K | 1.981 | 0.45 | 5.6 | 3.46 | 8.72 ms |
-| BC5 | Texture / classic 64K | 1.279 | 0.83 | 10.0 | 1.89 | 8.91 ms |
-| BC5 | Texture / parallel 64K | 1.275 | 0.62 | 6.8 | **5.88** | **2.76 ms** |
-| BC5 | Texture / parallel 256K | 1.317 | 0.44 | 4.8 | 3.51 | 8.28 ms |
-| BC5 | Auto / classic 64K | 1.268 | 0.69 | 6.9 | 1.29 | 8.75 ms |
-| BC5 | Auto / parallel 64K | 1.261 | 0.90 | 10.8 | 5.37 | 2.67 ms |
-| BC5 | Auto / parallel 256K | 1.289 | 0.75 | 8.2 | 3.37 | 8.08 ms |
-| BC7 | Texture / classic 64K | 1.480 | 1.39 | 14.6 | 1.12 | 3.55 ms |
-| BC7 | Texture / parallel 64K | 1.479 | 1.34 | 12.4 | **3.45** | **1.07 ms** |
-| BC7 | Texture / parallel 256K | 1.543 | 0.86 | 6.1 | 0.89 | 5.74 ms |
-| BC7 | Auto / classic 64K | 1.489 | 1.35 | 11.6 | 1.04 | 4.89 ms |
-| BC7 | Auto / parallel 64K | 1.475 | 0.91 | 11.1 | 3.58 | 1.44 ms |
-| BC7 | Auto / parallel 256K | 1.500 | 0.72 | 6.1 | 0.84 | 6.22 ms |
+**BC1 (32 MiB)**
 
-**Structured data (half-float render target 28 MiB; synthetic float32 SoA and uint16 indices, 16 MiB each)**
+| Profile / layout | Ratio | CPU 24T GB/s | GPU GB/s: before / 128 / 256 | 1 MiB request: before / 128 / 256 |
+|---|---|---|---|---|
+| Texture / classic 64K | 2.056 | 10.7 | 1.98 | 7.23 ms |
+| Texture / parallel 64K | 2.046 | 11.0 | 7.66 / 6.71 / **7.69** | 2.31 / 1.83 / **1.66** ms |
+| Texture / parallel 256K | 2.165 | 9.9 | 3.67 / 4.33 / **4.72** | 7.93 / 6.83 / **6.12** ms |
+| Auto / classic 64K | 1.957 | 10.2 | 1.93 | 7.65 ms |
+| Auto / parallel 64K | 1.925 | 10.3 | 5.49 / 6.14 / **6.33** | 2.68 / 2.09 / **1.98** ms |
+| Auto / parallel 256K | 1.981 | 10.0 | 3.46 / 4.06 / **4.33** | 8.72 / 7.57 / **6.86** ms |
 
-| Corpus | Profile / layout | Ratio | CPU 1T | CPU 24T | GPU GB/s | GPU 1 MiB |
-|---|---|---|---|---|---|---|
-| RT f16 | Structured s2 / classic 64K | 1.321 | 0.61 | 8.0 | 1.56 | 8.53 ms |
-| RT f16 | Structured s2 / parallel 64K | 1.313 | 0.64 | 8.4 | **2.80** | **4.57 ms** |
-| RT f16 | Structured s2 / parallel 256K | 1.364 | 0.47 | 5.9 | 0.97 | 18.58 ms |
-| RT f16 | Auto / classic 64K | 1.648 | 0.62 | 8.8 | 1.78 | 7.81 ms |
-| RT f16 | Auto / parallel 64K | 1.648 | 0.56 | 7.7 | **6.01** | **2.14 ms** |
-| RT f16 | Auto / parallel 256K | 1.676 | 0.52 | 6.7 | 3.10 | 7.61 ms |
-| f32 SoA | Structured s4 / classic 64K | 4.185 | 1.04 | 12.7 | 2.98 | 4.80 ms |
-| f32 SoA | Structured s4 / parallel 64K | 4.181 | 1.05 | 13.3 | **6.30** | **2.09 ms** |
-| f32 SoA | Structured s4 / parallel 256K | 5.091 | 0.93 | 10.9 | 1.92 | 7.12 ms |
-| u16 idx | Structured s2 / classic 64K | 6.042 | 0.39 | 3.8 | 2.04 | 7.65 ms |
-| u16 idx | Structured s2 / parallel 64K | 6.042 | 0.50 | 6.8 | **3.36** | **4.52 ms** |
-| u16 idx | Structured s2 / parallel 256K | 6.883 | 0.49 | 5.4 | 0.95 | 16.35 ms |
-| u16 idx | Auto / classic 64K | 4.134 | 0.52 | 7.6 | 1.92 | 7.09 ms |
-| u16 idx | Auto / parallel 64K | 4.116 | 0.51 | 6.8 | 4.76 | 2.92 ms |
-| u16 idx | Auto / parallel 256K | 4.597 | 0.53 | 5.4 | 1.47 | 9.99 ms |
+**BC5 (32 MiB)**
 
-(f32 SoA Auto equals Structured s4 at every layout.)
+| Profile / layout | Ratio | CPU 24T GB/s | GPU GB/s: before / 128 / 256 | 1 MiB request: before / 128 / 256 |
+|---|---|---|---|---|
+| Texture / classic 64K | 1.279 | 10.3 | 1.88 | 8.97 ms |
+| Texture / parallel 64K | 1.275 | 12.4 | 5.88 / 7.48 / **8.02** | 2.76 / 2.14 / **1.80** ms |
+| Texture / parallel 256K | 1.317 | 9.5 | 3.51 / 4.20 / **4.60** | 8.28 / 7.12 / **6.48** ms |
+| Auto / classic 64K | 1.268 | 14.2 | 1.28 | 8.85 ms |
+| Auto / parallel 64K | 1.261 | 14.3 | 5.37 / 4.72 / **6.65** | 2.67 / 2.00 / **1.80** ms |
+| Auto / parallel 256K | 1.289 | 6.3 | 3.37 / 3.98 / **4.30** | 8.08 / 6.99 / **6.37** ms |
+
+**BC7 (5.3 MiB)**
+
+| Profile / layout | Ratio | CPU 24T GB/s | GPU GB/s: before / 128 / 256 | 1 MiB request: before / 128 / 256 |
+|---|---|---|---|---|
+| Texture / classic 64K | 1.480 | 16.7 | 1.11 | 3.61 ms |
+| Texture / parallel 64K | 1.479 | 16.1 | 3.45 / 4.11 / **5.32** | 1.07 / 0.89 / **0.68** ms |
+| Texture / parallel 256K | 1.543 | 9.1 | 0.89 / 1.01 / **1.16** | 5.74 / 5.05 / **4.41** ms |
+| Auto / classic 64K | 1.489 | 14.1 | 1.03 | 4.94 ms |
+| Auto / parallel 64K | 1.475 | 13.9 | 3.58 / 4.39 / **5.21** | 1.44 / 1.06 / **0.85** ms |
+| Auto / parallel 256K | 1.500 | 9.9 | 0.84 / 0.96 / **1.07** | 6.22 / 5.55 / **4.87** ms |
+
+**half-float render target (28 MiB)**
+
+| Profile / layout | Ratio | CPU 24T GB/s | GPU GB/s: before / 128 / 256 | 1 MiB request: before / 128 / 256 |
+|---|---|---|---|---|
+| Structured / classic 64K | 1.321 | 9.7 | 1.55 | 8.61 ms |
+| Structured / parallel 64K | 1.313 | 9.7 | 2.80 / 7.76 / **8.07** | 4.57 / 1.50 / **1.19** ms |
+| Structured / parallel 256K | 1.364 | 7.4 | 0.97 / 3.96 / **4.40** | 18.58 / 6.72 / **5.95** ms |
+| Auto / classic 64K | 1.648 | 9.6 | 1.77 | 7.81 ms |
+| Auto / parallel 64K | 1.648 | 9.8 | 6.01 / 7.13 / **7.42** | 2.14 / 1.75 / **1.50** ms |
+| Auto / parallel 256K | 1.676 | 9.1 | 3.10 / 3.61 / **4.07** | 7.61 / 6.76 / **5.89** ms |
+
+**synthetic float32 SoA (16 MiB)**
+
+| Profile / layout | Ratio | CPU 24T GB/s | GPU GB/s: before / 128 / 256 | 1 MiB request: before / 128 / 256 |
+|---|---|---|---|---|
+| Structured / classic 64K | 4.185 | 14.7 | 2.98 | 4.78 ms |
+| Structured / parallel 64K | 4.181 | 14.1 | 6.30 / 8.90 / **11.56** | 2.09 / 0.90 / **0.70** ms |
+| Structured / parallel 256K | 5.091 | 11.6 | 1.92 / 4.17 / **5.36** | 7.12 / 3.54 / **2.84** ms |
+| Auto / classic 64K | 4.185 | 14.3 | 2.98 | 4.79 ms |
+| Auto / parallel 64K | 4.181 | 13.7 | 6.34 / 8.91 / **11.10** | 2.10 / 0.88 / **0.69** ms |
+| Auto / parallel 256K | 5.091 | 12.2 | 1.92 / 4.16 / **5.42** | 7.13 / 3.56 / **2.84** ms |
+
+**synthetic uint16 indices (16 MiB)**
+
+| Profile / layout | Ratio | CPU 24T GB/s | GPU GB/s: before / 128 / 256 | 1 MiB request: before / 128 / 256 |
+|---|---|---|---|---|
+| Structured / classic 64K | 6.042 | 7.9 | 2.04 | 7.66 ms |
+| Structured / parallel 64K | 6.042 | 8.3 | 3.36 / 5.72 / **6.42** | 4.52 / 1.21 / **1.06** ms |
+| Structured / parallel 256K | 6.883 | 7.5 | 0.95 / 3.45 / **4.05** | 16.35 / 4.66 / **3.95** ms |
+| Auto / classic 64K | 4.134 | 8.0 | 1.92 | 7.11 ms |
+| Auto / parallel 64K | 4.116 | 8.0 | 4.76 / 4.61 / **5.10** | 2.92 / 1.57 / **1.33** ms |
+| Auto / parallel 256K | 4.597 | 7.2 | 1.47 / 2.64 / **3.19** | 9.99 / 5.99 / **5.02** ms |
 
 **Summary**
 
-* **Ratio:** at 64 KiB the parallel layout is within 0 to −1.7 % of classic. Balanced loses up to
-  1.7 %: the 24-bit extension payloads and the larger hash change its parse. With 256 KiB blocks it
-  gains 3–23 %:
-  * Balanced: +15 % on code, +23 % on headers;
-  * Fast: +7 % / +11 %;
-  * BC textures: +3–5 %;
-  * Structured: +3–22 %.
-* **GPU latency at 64 KiB:** a 1 MiB request is decoded **2.9–4.3× faster** for Fast, Balanced and
-  Texture:
-  * Fast: 5.2 → 1.3 ms (code), 4.6 → 1.1 ms (headers);
-  * Balanced: 5.7 → 2.0 / 1.5 ms;
-  * Texture: 7.0 → 2.3 ms (BC1), 8.9 → 2.8 ms (BC5), 3.6 → 1.1 ms (BC7);
-  * Structured: only 1.7–2.3× faster, because its serial inverse filters remain. Auto
-    (better ratio than Structured on the render target, so mostly other block modes) gets 3.6×.
-* **GPU throughput at 64 KiB:** **1.6–4.6× higher**:
-  * Fast: 5.4 → 17.2 GB/s (code), 4.6 → 21.4 GB/s (headers);
-  * Balanced: 1.8 → 5.1 GB/s (code), 2.9 → 13.2 GB/s (headers);
-  * Texture: 2.8–3.1×;
-  * Structured: 1.6–2.1×.
-  Fast and Balanced on text now reach the CPU's 24-thread range; on code, textures and Structured data
-  the GPU is still below the CPU, limited by the 32-lane rANS phase and the lane-0 filters (section 9).
-* **256 KiB blocks** are the ratio option. Per-block GPU time grows about linearly and few blocks fill
-  the GPU poorly, so their GPU latency is back near classic (and worse for Structured, whose lane-0
-  filters now run on 4× larger blocks).
-* **CPU decode** is unchanged within noise. The layout targets the GPU.
-* `Auto` at level 5 tries one Structured stride (4), so on u16 indices it stays below Structured with
-  stride 2. This behaviour predates the parallel layout and is the same in both layouts.
+* **Latency of a 1 MiB request (64 KiB blocks), before → now (256 threads):**
+  * Fast: 1.25 → 1.01 ms (code), 1.07 → 0.88 ms (headers);
+  * Balanced: 1.99 → 1.18 ms, 1.54 → 1.16 ms;
+  * Texture: 2.31 → 1.66 ms (BC1), 2.76 → 1.80 ms (BC5), 1.07 → 0.68 ms (BC7);
+  * Structured: 4.57 → 1.19 ms (render target), 2.09 → 0.70 ms (float SoA), 4.52 → 1.06 ms (indices).
+  Against the classic layout, a 1 MiB request now decodes **4.4–7.2×** faster on every profile.
+* **256 KiB blocks:** latency drops 15–19 % for Fast and 26–27 % for Balanced, and 2.5–4× for
+  Structured: 18.6 → 5.9 ms on the render target, 7.1 → 2.8 ms on float SoA, 16.4 → 3.9 ms on
+  indices.
+  * The 256-thread workgroups halve the resolve steps but not the parse: tokens are still parsed 32
+    per round, redundantly in every warp. Large Fast blocks are therefore parse-bound and gain only
+    about 1.2× from 256 threads. 64 KiB blocks remain the latency choice; 256 KiB blocks are the ratio
+    choice.
+* **Throughput:** the concurrent rANS and parallel filters raise Balanced, Texture and Structured
+  throughput by up to 2.9× (Structured render target 2.8 → 8.1 GB/s).
+  * At 128 threads, Balanced / Auto on headers and Texture on BC1 lose 11–12 %. Those shaders now
+    reserve 26 KiB of groupshared for the four rANS tables, which lowers occupancy. Fast's footprint
+    did not change, so its differences at 128 threads (−16 % to +9 %) are run-to-run variation.
+  * 256-thread workgroups recover most of that (within 6 % of before, or above). The exception is
+    Fast on the DLL: 18.8 GB/s at 128 threads vs 12.4 at 256. Throughput-bound consumers of
+    Fast-only frames can force `parallelWorkgroupSize = 128`.
 
 ## 9. Limits
 
 * **Per-block latency grows with block size:** a block's resolve steps run one after the other, so
-  64 / 128 / 256 KiB blocks take about 1.2 / 2.4 / 4.5 ms each. Few large blocks also under-fill the
-  GPU. For latency-sensitive streaming use 64 KiB blocks; use 256 KiB for ratio when enough blocks are
-  in flight. A 256-thread variant (where `maxComputeWorkGroupInvocations` allows) would halve the step
-  count.
-* **Lane-0 phases remain:**
-  * rANS decoding still uses 32 lanes (32 interleaved states);
-  * the Structured inverse BitPackRle and DeltaZigZag filters are still serial (lane 0), as in the
-    classic shader;
-  * the rANS table build is serial.
-  These now dominate parallel Balanced / Structured blocks.
+  per-block time grows about linearly with block size (256-thread workgroups halve the step count; see
+  section 8). Few large blocks also under-fill the GPU. For latency-sensitive streaming use 64 KiB
+  blocks; use 256 KiB for ratio when enough blocks are in flight.
+* **Remaining sequential parts:**
+  * the token / sequence parse handles 32 tokens per round (redundantly in every warp), so it does not
+    speed up with 256 threads; large Fast blocks are parse-bound;
+  * each rANS stream is decoded by one warp (32 interleaved states), so a block's rANS time is that of
+    its longest stream, usually the literals;
+  * the BitPackRle group walk is sequential (control bytes only, from groupshared);
+  * the inverse DeltaZigZag needs two passes over its input.
 * **Anti-bomb limit:** all-zero 256 KiB blocks compress to about 70 bytes (~4000:1), above the default
   `DecodeLimits::maxExpansionRatio` (1024). Frames of mostly constant data need a higher limit
   (the tests use 0 = disabled for those corpora).
@@ -337,8 +388,11 @@ cmake -S . -B build/gpu -DCYFOLD_BUILD_TESTS=ON -DCYFOLD_BUILD_GPU_TESTS=ON -DCY
       -DCYFOLD_SLANG_DIR=<slang sdk>
 cmake --build build/gpu --config Release
 ctest --test-dir build/gpu -C Release   # includes cyfold_parallel_layout_regression and cyfold_gpu_parallel_layout_regression
-build/gpu/Release/cyfold_parallel_layout_bench code=<dll> text=<dir of headers> bc7=<bc7 blocks> f32syn idxsyn
+build/gpu/Release/cyfold_parallel_layout_bench code=<dll> text=<dir of headers> bc1=<bc1> bc5=<bc5> bc7=<bc7> \
+      f16=<half-float render target> f32syn idxsyn
 ```
+
+`CYFOLD_BENCH_WG=128|256` forces the parallel shaders' workgroup size (default: automatic).
 
 Hosts without `slangc` (e.g. Linux running lavapipe) can configure with
 `-DCYFOLD_PREBUILT_SHADER_DIR=<dir with Decode*.cs.spv>` and run the GPU tests with

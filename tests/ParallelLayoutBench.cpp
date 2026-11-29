@@ -11,7 +11,9 @@
 // ratio, CPU decode 1 thread / all threads, GPU kernel throughput on the whole corpus, and GPU kernel
 // latency of a 1 MiB streaming request (its own frame, taken from the middle of the corpus). GPU
 // timings repeat the decode back to back in one submission (VulkanRunnerConfig::benchmarkRepeats)
-// after a warm-up, so the GPU runs at its P0 clocks; best of 5.
+// after a warm-up, so the GPU runs at its P0 clocks; best of 5. CYFOLD_BENCH_WG=128 / 256 forces the
+// workgroup size of the parallel shaders, CYFOLD_BENCH_MAX_MB caps corpus sizes (default 64) and
+// CYFOLD_BENCH_OPTION_A=1 adds the "32 independent sub-streams" ratio estimate.
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -158,8 +160,14 @@ int main(int argc, char** argv) {
     cfg.shaderSpvDir = CYFOLD_SHADER_BINARY_DIR;
     cfg.enableValidation = false;
     cfg.benchmarkRepeats = 32u;
+    // CYFOLD_BENCH_WG=128 / 256 forces the parallel shaders' workgroup size (default: automatic).
+    const std::string wgEnv = envValue("CYFOLD_BENCH_WG");
+    cfg.parallelWorkgroupSize = wgEnv.empty() ? 0u : static_cast<uint32_t>(std::strtoul(wgEnv.c_str(), nullptr, 10));
     const bool hasGpu = runner.initialize(cfg).isOk();
-    if (hasGpu) std::cout << "GPU: " << runner.deviceName() << "\n";
+    if (hasGpu) {
+        std::cout << "GPU: " << runner.deviceName() << " | parallel workgroup " << runner.parallelWorkgroupSize()
+                  << " threads\n";
+    }
 #else
     const bool hasGpu = false;
 #endif
