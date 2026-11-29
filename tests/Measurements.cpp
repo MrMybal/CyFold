@@ -51,7 +51,7 @@ std::vector<uint8_t> makeBc7Synthetic(size_t size) {
         b[1] = static_cast<uint8_t>((i / 8u) & 0x7Fu);
         b[2] = static_cast<uint8_t>(((i / 16u) * 3u) & 0x7Fu);
         b[3] = static_cast<uint8_t>(((i / 32u) * 5u) & 0x7Fu);
-        for (int k = 4; k < 16; ++k) {
+        for (size_t k = 4u; k < 16u; ++k) {
             b[k] = static_cast<uint8_t>(((i + k) * 17u) & 0xFFu);
         }
     }
@@ -59,7 +59,7 @@ std::vector<uint8_t> makeBc7Synthetic(size_t size) {
 }
 
 // std::getenv without MSVC's C4996 deprecation noise.
-const char* benchEnv(const char* name) {
+[[maybe_unused]] const char* benchEnv(const char* name) {
     return std::getenv(name);
 }
 

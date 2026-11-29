@@ -134,6 +134,8 @@ endif()
 # Offline Slang -> SPIR-V Shader Compilation (used by GPU tests, benchmarks, CLI)
 # ---------------------------------------------------------------------------
 set(_cyfold_shader_out_dir "${CMAKE_CURRENT_BINARY_DIR}/shaders")
+set(CYFOLD_PREBUILT_SHADER_DIR "" CACHE PATH
+    "Directory holding prebuilt Decode*.cs.spv, used when slangc is unavailable (e.g. SPIR-V built on another host)")
 set(_cyfold_shader_includes
     "${CMAKE_CURRENT_SOURCE_DIR}/shaders/cyfold"
     "${CMAKE_CURRENT_SOURCE_DIR}/include/cyfold/shared"
@@ -203,6 +205,11 @@ if(CYFOLD_HAS_SLANGC AND (CYFOLD_BUILD_GPU_TESTS OR CYFOLD_BUILD_MEASUREMENTS OR
         DEPENDS "${_spv_fast}" "${_spv_rans}" "${_spv_struct}" "${_spv_tex}" "${_spv_parallel_fast}"
                 "${_spv_parallel_balanced}" "${_spv_parallel_struct}" "${_spv_parallel_tex}"
     )
+elseif(CYFOLD_PREBUILT_SHADER_DIR AND (CYFOLD_BUILD_GPU_TESTS OR CYFOLD_BUILD_MEASUREMENTS OR CYFOLD_BUILD_CLI))
+    # SPIR-V is target independent: reuse shaders compiled by slangc elsewhere.
+    set(_cyfold_shader_out_dir "${CYFOLD_PREBUILT_SHADER_DIR}")
+    message(STATUS "CyFold: using prebuilt shaders from ${CYFOLD_PREBUILT_SHADER_DIR}")
+    add_custom_target(cyfold_compiled_shaders)
 endif()
 
 # ---------------------------------------------------------------------------

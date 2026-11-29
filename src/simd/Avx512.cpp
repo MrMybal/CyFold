@@ -12,6 +12,12 @@
 #include <cstring>
 #include <immintrin.h>
 
+#if defined(__GNUC__) && !defined(__clang__)
+// Without optimisation GCC implements the AVX-512 gather intrinsics as macros that convert the
+// __mmask16 argument to `short`, which -Wsign-conversion reports inside the macro expansion.
+#pragma GCC diagnostic ignored "-Wsign-conversion"
+#endif
+
 namespace cyfold {
 
 namespace {

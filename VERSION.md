@@ -1,5 +1,15 @@
 # CyFold Version History
 
+## Unreleased
+
+Classic-layout frames (the default) are written byte for byte as in 0.2.0 and stay readable both ways. Parallel-layout frames (container version 2) cannot be read by 0.2.0 or older decoders.
+
+- Parallel frame layout for every profile: `CompressOptions::frameLayout = FrameLayout::Parallel` (CLI `--layout parallel`) replaces the 0.2.0 `formatVersion = 2` prototype. Fast, Balanced, Structured, Texture and Auto blocks of up to 256 KiB use whole-block LZ windows (24-bit offsets) and are decoded on the GPU by a 128-thread workgroup per block: prefix-sum parse, repeat-offset scan, word-parallel resolve with pointer jumping. GPU == CPU bit-exact, with the same validation as the classic decoders. On an RTX 3090 with 64 KiB blocks, a 1 MiB request decodes 2.9–4.3× faster for Fast, Balanced and Texture (1.7–2.3× for Structured), and throughput rises 1.6–4.6× (Fast on C headers: 4.6 → 21.4 GB/s); 256 KiB blocks gain 3–23 % ratio. Measurements: [ParallelLayout.md](docs/ParallelLayout.md).
+- API rename: `FrameLayout` / `FrameInfo::layout`, `isValidBlockSizeForLayout`, `maxBlockSizeForLayout`, `encodeParallelFastBlock` / `decodeParallelFastBlock` (`ParallelFastCodec.h`), `encodeParallelBalancedBlock` / `decodeParallelBalancedBlock`; `decodeStructuredBlock` / `decodeTextureBlock` take an optional `FrameLayout`; `GpuDecodeShader::DecodeParallel{Fast,Balanced,Structured,Texture}`, `gpuDecodeShaderForBlock(FrameLayout, mode)`, `gpuScratchBytesPerBlock`, `GpuDispatchPlan::scratchStrideBytes`.
+- GPU shaders run on any subgroup size (groupshared fallback when subgroups are not 32-lane warps); classic and parallel shaders verified on Mesa lavapipe (8-lane subgroups) as well as on an RTX 3090.
+- `VulkanRunnerConfig::benchmarkRepeats` repeats the dispatches in one submission for stable timings; CMake `CYFOLD_PREBUILT_SHADER_DIR` reuses prebuilt SPIR-V when `slangc` is unavailable.
+- Fixed: GCC Debug builds with `-Werror` (AVX-512 gather intrinsics, measurement suite warnings).
+
 ## 0.2.0 (2026-11-28)
 
 Frames written with `Profile::Auto` (profile id 4) cannot be read by 0.1.0 decoders; all other frames stay readable both ways.

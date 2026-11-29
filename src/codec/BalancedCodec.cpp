@@ -20,10 +20,6 @@ namespace cyfold {
 
 namespace {
 
-inline uint16_t readLe16(const uint8_t* p) noexcept {
-    return static_cast<uint16_t>(p[0]) | static_cast<uint16_t>(static_cast<uint16_t>(p[1]) << 8u);
-}
-
 inline uint32_t readLe32(const uint8_t* p) noexcept {
     return static_cast<uint32_t>(p[0]) |
            (static_cast<uint32_t>(p[1]) << 8u) |

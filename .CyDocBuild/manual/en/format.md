@@ -5,7 +5,7 @@ description: Understand the version 1 header, block directory and payload modes.
 section: Reference
 parent: overview
 order: 60
-revision: 2
+revision: 3
 previous: integration
 next: troubleshooting
 ---
@@ -48,5 +48,9 @@ Payload mode 0 is `StoredRaw`; 1 is Fast; 2 is Balanced; 3 is Structured; 4 is T
 Decoders enforce the layout strictly: `directoryOffset` is 48, every block except the last holds exactly `blockSize` bytes, and payload offsets are 4-byte aligned, increasing and non-overlapping. A frame that breaks these rules is rejected.
 
 Fast separates offsets, tokens, extra lengths and literals. Balanced combines LZ77 with 32 rANS lanes and a 12-bit frequency scale. Structured records filters and stride before an inner payload; current encoders drop BitPackRle when it would expand a block. Texture records format and block count before its split-stream payload.
+
+## Parallel layout {#parallel-layout}
+
+`CompressOptions::frameLayout = FrameLayout::Parallel` (CLI `--layout parallel`) writes container version 2: second magic word `0x0200444C`, the same header, directory and checksums, and blocks of 16 to 256 KiB. Every profile is available. Its Fast and Balanced payloads (also inside Structured and Texture blocks) use a whole-block LZ window with 24-bit offsets and a token encoding whose stream positions are prefix sums, so the GPU decodes each block with a 128-thread workgroup instead of one lane. `FrameInfo::layout` reports the layout of a parsed frame. The classic layout stays the default and decodes exactly as before; `docs/ParallelLayout.md` specifies the parallel payloads and gives measurements.
 
 Use the library encoder for producing frames and its decoder for compatibility. The repository’s `docs/FormatSpec.md` supplies field-level details; declarations and decoder validation define the current implementation. Checksums are integrity checks, not encryption or authentication.

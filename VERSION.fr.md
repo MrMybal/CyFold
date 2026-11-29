@@ -1,5 +1,15 @@
 # Historique des versions de CyFold
 
+## Non publié
+
+Les trames au layout classique (par défaut) sont écrites octet pour octet comme en 0.2.0 et restent lisibles dans les deux sens. Les trames au layout parallèle (version de conteneur 2) ne sont pas lisibles par les décodeurs 0.2.0 ou antérieurs.
+
+- Layout de trame parallèle pour tous les profils : `CompressOptions::frameLayout = FrameLayout::Parallel` (CLI `--layout parallel`) remplace le prototype `formatVersion = 2` de la 0.2.0. Les blocs Fast, Balanced, Structured, Texture et Auto jusqu’à 256 Kio utilisent une fenêtre LZ couvrant tout le bloc (offsets sur 24 bits) et sont décompressés sur GPU par un groupe de travail de 128 fils par bloc : analyse par sommes préfixes, scan des offsets répétés, résolution parallèle par mot avec saut de pointeurs. Résultat GPU identique au CPU octet pour octet, avec la même validation que les décodeurs classiques. Sur une RTX 3090 avec des blocs de 64 Kio, une requête de 1 Mio se décompresse 2,9 à 4,3 fois plus vite pour Fast, Balanced et Texture (1,7 à 2,3 fois pour Structured), et le débit est multiplié par 1,6 à 4,6 (Fast sur des en-têtes C : 4,6 → 21,4 GB/s) ; les blocs de 256 Kio gagnent 3 à 23 % de taux. Mesures : [ParallelLayout.md](docs/ParallelLayout.md).
+- Renommage de l’API : `FrameLayout` / `FrameInfo::layout`, `isValidBlockSizeForLayout`, `maxBlockSizeForLayout`, `encodeParallelFastBlock` / `decodeParallelFastBlock` (`ParallelFastCodec.h`), `encodeParallelBalancedBlock` / `decodeParallelBalancedBlock` ; `decodeStructuredBlock` / `decodeTextureBlock` acceptent un `FrameLayout` facultatif ; `GpuDecodeShader::DecodeParallel{Fast,Balanced,Structured,Texture}`, `gpuDecodeShaderForBlock(FrameLayout, mode)`, `gpuScratchBytesPerBlock`, `GpuDispatchPlan::scratchStrideBytes`.
+- Les shaders GPU fonctionnent avec toute taille de sous-groupe (repli en mémoire partagée quand les sous-groupes ne sont pas des warps de 32 voies) ; shaders classiques et parallèles vérifiés sur Mesa lavapipe (sous-groupes de 8 voies) et sur une RTX 3090.
+- `VulkanRunnerConfig::benchmarkRepeats` répète les dispatches dans une même soumission pour des mesures stables ; l’option CMake `CYFOLD_PREBUILT_SHADER_DIR` réutilise des SPIR-V précompilés quand `slangc` est absent.
+- Corrigé : compilation GCC Debug avec `-Werror` (intrinsèques gather AVX-512, avertissements de la suite de mesures).
+
 ## 0.2.0 (2026-11-28)
 
 Les trames écrites avec `Profile::Auto` (identifiant de profil 4) ne sont pas lisibles par les décodeurs 0.1.0 ; toutes les autres trames restent lisibles dans les deux sens.

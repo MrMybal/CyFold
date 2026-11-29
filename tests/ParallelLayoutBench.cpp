@@ -1,13 +1,20 @@
-// Format v1 vs v2 measurements on real files (docs/ParallelLayout.md section "Measurements").
+// Classic vs parallel frame layout measurements (docs/ParallelLayout.md section "Measurements").
 //
-//   cyfold_parallel_layout_bench <file-or-directory> [...]
+//   cyfold_parallel_layout_bench <kind>=<file-or-directory> ... [f32syn] [idxsyn]
 //
-// A directory argument concatenates every *.h / *.hpp / *.c file below it (sorted, up to 64 MiB).
-// For each corpus: ratio, CPU decode (1 thread / all threads), GPU kernel throughput for the whole
-// corpus and GPU kernel latency for streaming-sized requests, plus the ratio an "independent
-// 32 sub-streams per block" layout (option A of the design doc) would cost.
+// kind selects the profiles measured on the corpus:
+//   code / text      : Fast, Balanced, Auto           (a directory concatenates its *.h / *.hpp / *.c)
+//   bc1 / bc5 / bc7  : Texture (that format), Auto
+//   f32 / f16 / idx  : Structured (stride 4 / 2 / 2), Auto
+//   f32syn / idxsyn  : synthetic float32 SoA / uint16 index buffer (16 MiB), Structured + Auto
+// For every profile: classic 64 KiB, parallel 64 KiB and parallel 256 KiB blocks, level 5. Columns:
+// ratio, CPU decode 1 thread / all threads, GPU kernel throughput on the whole corpus, and GPU kernel
+// latency of a 1 MiB streaming request (its own frame, taken from the middle of the corpus). GPU
+// timings repeat the decode back to back in one submission (VulkanRunnerConfig::benchmarkRepeats)
+// after a warm-up, so the GPU runs at its P0 clocks; best of 5.
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -27,7 +34,7 @@
 
 namespace {
 
-std::vector<uint8_t> loadCorpus(const std::filesystem::path& path) {
+std::vector<uint8_t> loadCorpus(const std::filesystem::path& path, size_t maxBytes) {
     std::vector<uint8_t> data;
     auto append = [&](const std::filesystem::path& p) {
         std::ifstream f(p, std::ios::binary);
@@ -47,14 +54,40 @@ std::vector<uint8_t> loadCorpus(const std::filesystem::path& path) {
         }
         std::sort(files.begin(), files.end());
         for (const auto& f : files) {
-            if (data.size() >= (64u << 20u)) break;
+            if (data.size() >= maxBytes) break;
             append(f);
         }
-        if (data.size() > (64u << 20u)) data.resize(64u << 20u);
     } else {
         append(path);
     }
+    if (data.size() > maxBytes) data.resize(maxBytes);
     return data;
+}
+
+std::vector<uint8_t> makeFloatSoa(size_t size) {
+    std::vector<uint8_t> out(size & ~size_t{3u});
+    for (size_t i = 0u; i * 4u < out.size(); ++i) {
+        const float f = 250.0f + std::sin(static_cast<float>(i) * 0.001f) * 8.0f + static_cast<float>(i % 7u) * 0.01f;
+        std::memcpy(out.data() + i * 4u, &f, 4u);
+    }
+    return out;
+}
+
+// Triangle-list style uint16 indices: mostly small forward deltas with occasional restarts.
+std::vector<uint8_t> makeIndices(size_t size) {
+    std::vector<uint8_t> out(size & ~size_t{1u});
+    uint32_t base = 0u;
+    uint64_t x = 0x1234567ULL;
+    for (size_t i = 0u; i * 2u < out.size(); ++i) {
+        x ^= x << 13u;
+        x ^= x >> 7u;
+        x ^= x << 17u;
+        if ((i % 3u) == 0u) base = (base + 1u + static_cast<uint32_t>(x % 3u)) & 0xFFFFu;
+        const uint16_t v = static_cast<uint16_t>((base + (i % 3u) + ((x >> 8u) % 2u)) & 0xFFFFu);
+        out[i * 2u] = static_cast<uint8_t>(v & 0xFFu);
+        out[i * 2u + 1u] = static_cast<uint8_t>(v >> 8u);
+    }
+    return out;
 }
 
 std::string envValue(const char* name) {
@@ -75,22 +108,32 @@ double secondsSince(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
-struct Config {
-    const char* name;
-    uint8_t version;
-    uint32_t blockSize;
+struct ProfileSpec {
+    cyfold::Profile profile;
+    uint8_t stride;
+    cyfold::TextureFormat format;
 };
 
-// Option A estimate: every block split into 32 independent v1 Fast sub-streams (window = segment).
+std::vector<ProfileSpec> profilesFor(const std::string& kind) {
+    using P = cyfold::Profile;
+    using F = cyfold::TextureFormat;
+    if (kind == "code" || kind == "text") return {{P::Fast, 4u, F::BC7}, {P::Balanced, 4u, F::BC7}, {P::Auto, 4u, F::BC7}};
+    if (kind == "bc1") return {{P::Texture, 4u, F::BC1}, {P::Auto, 4u, F::BC1}};
+    if (kind == "bc5") return {{P::Texture, 4u, F::BC5}, {P::Auto, 4u, F::BC5}};
+    if (kind == "bc7") return {{P::Texture, 4u, F::BC7}, {P::Auto, 4u, F::BC7}};
+    if (kind == "f32" || kind == "f32syn") return {{P::Structured, 4u, F::BC7}, {P::Auto, 4u, F::BC7}};
+    if (kind == "f16" || kind == "idx" || kind == "idxsyn") return {{P::Structured, 2u, F::BC7}, {P::Auto, 2u, F::BC7}};
+    return {};
+}
+
+// Option A of the design doc: every block split into 32 independent classic Fast sub-streams.
 uint64_t independentSubstreamBytes(const std::vector<uint8_t>& data, uint32_t blockSize) {
     uint64_t total = 0u;
     const uint32_t seg = blockSize / 32u;
     std::vector<uint8_t> payload;
     for (size_t off = 0u; off < data.size(); off += seg) {
         const size_t len = std::min<size_t>(seg, data.size() - off);
-        if (!cyfold::encodeFastBlock(std::span<const uint8_t>(data.data() + off, len), 5u, payload).isOk()) {
-            return 0u;
-        }
+        if (!cyfold::encodeFastBlock(std::span<const uint8_t>(data.data() + off, len), 5u, payload).isOk()) return 0u;
         total += std::min<size_t>(payload.size(), len) + 4u; // + per-sub-stream size word
     }
     return total + 48u + 32u * ((data.size() + blockSize - 1u) / blockSize);
@@ -100,140 +143,148 @@ uint64_t independentSubstreamBytes(const std::vector<uint8_t>& data, uint32_t bl
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::cerr << "usage: cyfold_parallel_layout_bench <file-or-directory> [...]\n";
+        std::cerr << "usage: cyfold_parallel_layout_bench <kind>=<file-or-dir> ... [f32syn] [idxsyn]\n";
         return 2;
     }
     const uint32_t hwThreads = std::max(1u, std::thread::hardware_concurrency());
     cyfold::DefaultJobSystem jobs(hwThreads);
-    // Shader experiments only: CYFOLD_BENCH_NOVERIFY=1 skips the GPU output comparison;
-    // CYFOLD_BENCH_CONFIGS=n limits the run to the first n configurations.
-    const bool verifyGpu = envValue("CYFOLD_BENCH_NOVERIFY").empty();
-    const std::string cfgEnv = envValue("CYFOLD_BENCH_CONFIGS");
-    const size_t maxConfigs = cfgEnv.empty() ? 4u : std::strtoul(cfgEnv.c_str(), nullptr, 10);
+    const bool optionA = !envValue("CYFOLD_BENCH_OPTION_A").empty();
+    const std::string maxMbEnv = envValue("CYFOLD_BENCH_MAX_MB");
+    const size_t maxBytes = (maxMbEnv.empty() ? size_t{64u} : std::strtoul(maxMbEnv.c_str(), nullptr, 10)) << 20u;
 
 #if defined(CYFOLD_HAS_VULKAN_RUNNER) && CYFOLD_HAS_VULKAN_RUNNER
     cyfold::gpu::VulkanRunner runner;
     cyfold::gpu::VulkanRunnerConfig cfg{};
     cfg.shaderSpvDir = CYFOLD_SHADER_BINARY_DIR;
     cfg.enableValidation = false;
-    // Each timed submission repeats the decode back to back (>= ~0.3 s of GPU work at the largest
-    // request) so the GPU runs at its P0 clocks; reported times are per repetition.
-    cfg.benchmarkRepeats = 64u;
+    cfg.benchmarkRepeats = 32u;
     const bool hasGpu = runner.initialize(cfg).isOk();
     if (hasGpu) std::cout << "GPU: " << runner.deviceName() << "\n";
 #else
     const bool hasGpu = false;
 #endif
+    (void)hasGpu;
     std::cout << "CPU threads: " << hwThreads << "\n";
 
-    const Config configs[] = {
-        {"v1 Fast 64K", 1u, 65536u},
-        {"v2 Fast 64K", 2u, 65536u},
-        {"v2 Fast 128K", 2u, 131072u},
-        {"v2 Fast 256K", 2u, 262144u},
-    };
     cyfold::DecodeLimits lim = cyfold::DecodeLimits::streaming();
     lim.verifyBlockChecksums = false; // measure the codec, not XXH64
     lim.maxUncompressedBytes = 1ULL << 31u;
+    lim.maxExpansionRatio = 0u;
+
+    struct Layout {
+        const char* name;
+        cyfold::FrameLayout layout;
+        uint32_t blockSize;
+    };
+    const Layout layouts[] = {
+        {"classic 64K", cyfold::FrameLayout::Classic, 65536u},
+        {"parallel 64K", cyfold::FrameLayout::Parallel, 65536u},
+        {"parallel 256K", cyfold::FrameLayout::Parallel, 262144u},
+    };
 
     for (int a = 1; a < argc; ++a) {
-        const auto data = loadCorpus(argv[a]);
-        if (data.empty()) {
-            std::cerr << "skip (empty / unreadable): " << argv[a] << "\n";
+        const std::string arg = argv[a];
+        const size_t eq = arg.find('=');
+        const std::string kind = eq == std::string::npos ? arg : arg.substr(0u, eq);
+        std::vector<uint8_t> data;
+        if (kind == "f32syn") data = makeFloatSoa(16u << 20u);
+        else if (kind == "idxsyn") data = makeIndices(16u << 20u);
+        else if (eq != std::string::npos) data = loadCorpus(arg.substr(eq + 1u), maxBytes);
+        const auto profiles = profilesFor(kind);
+        if (data.empty() || profiles.empty()) {
+            std::cerr << "skip: " << arg << "\n";
             continue;
         }
-        std::cout << "\n=== " << argv[a] << " (" << data.size() << " B) ===\n";
-        std::cout << std::left << std::setw(14) << "config" << std::right << std::setw(8) << "ratio" << std::setw(11)
-                  << "enc MB/s" << std::setw(11) << "dec1T GB/s" << std::setw(11) << "decNT GB/s" << std::setw(11)
-                  << "GPU GB/s" << std::setw(12) << "GPU 1MiB ms" << std::setw(12) << "GPU 4MiB ms" << std::setw(13)
-                  << "GPU 16MiB ms" << "\n";
+        std::cout << "\n=== " << arg << " (" << data.size() << " B) ===\n";
+        std::cout << std::left << std::setw(26) << "profile / layout" << std::right << std::setw(8) << "ratio"
+                  << std::setw(11) << "CPU1T GB/s" << std::setw(11) << "CPUNT GB/s" << std::setw(10) << "GPU GB/s"
+                  << std::setw(13) << "GPU 1MiB ms" << "\n";
 
-        for (size_t ci = 0u; ci < std::min<size_t>(maxConfigs, 4u); ++ci) {
-            const Config& c = configs[ci];
-            cyfold::CompressOptions o{};
-            o.profile = cyfold::Profile::Fast;
-            o.level = 5u;
-            o.blockSize = c.blockSize;
-            o.frameLayout = static_cast<cyfold::FrameLayout>(c.version);
-            o.maxThreads = hwThreads;
-            const auto te = std::chrono::steady_clock::now();
-            auto comp = cyfold::compress(data, o);
-            const double encSec = secondsSince(te);
-            if (!comp.isOk()) {
-                std::cerr << c.name << ": " << comp.status().toString() << "\n";
-                continue;
-            }
-            const auto& frame = comp.value();
-            std::vector<uint8_t> out(data.size());
-
-            double best1 = 1e30;
-            for (int r = 0; r < 5; ++r) {
-                const auto t0 = std::chrono::steady_clock::now();
-                auto res = cyfold::decompressToBuffer(frame, out, lim);
-                const double s = secondsSince(t0);
-                if (!res.isOk() || out != data) {
-                    std::cerr << c.name << ": CPU decode mismatch\n";
-                    return 1;
+        for (const ProfileSpec& ps : profiles) {
+            for (const Layout& L : layouts) {
+                cyfold::CompressOptions o{};
+                o.profile = ps.profile;
+                o.level = 5u;
+                o.blockSize = L.blockSize;
+                o.frameLayout = L.layout;
+                o.structuredStride = ps.stride;
+                o.textureFormat = ps.format;
+                o.maxThreads = hwThreads;
+                auto comp = cyfold::compress(data, o);
+                if (!comp.isOk()) {
+                    std::cerr << "compress failed: " << comp.status().toString() << "\n";
+                    continue;
                 }
-                best1 = std::min(best1, s);
-            }
-            double bestN = 1e30;
-            for (int r = 0; r < 10; ++r) {
-                const auto t0 = std::chrono::steady_clock::now();
-                auto res = cyfold::decompressToBuffer(frame, out, lim, jobs);
-                const double s = secondsSince(t0);
-                if (!res.isOk()) return 1;
-                bestN = std::min(bestN, s);
-            }
+                const auto& frame = comp.value();
+                std::vector<uint8_t> out(data.size());
 
-            double gpuGBps = 0.0;
-            double latMs[3] = {0.0, 0.0, 0.0};
+                double best1 = 1e30;
+                for (int r = 0; r < 3; ++r) {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    auto res = cyfold::decompressToBuffer(frame, out, lim);
+                    const double s = secondsSince(t0);
+                    if (!res.isOk() || out != data) {
+                        std::cerr << "CPU decode mismatch\n";
+                        return 1;
+                    }
+                    best1 = std::min(best1, s);
+                }
+                double bestN = 1e30;
+                for (int r = 0; r < 10; ++r) {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    auto res = cyfold::decompressToBuffer(frame, out, lim, jobs);
+                    const double s = secondsSince(t0);
+                    if (!res.isOk()) return 1;
+                    bestN = std::min(bestN, s);
+                }
+
+                double gpuGBps = 0.0;
+                double latMs = 0.0;
 #if defined(CYFOLD_HAS_VULKAN_RUNNER) && CYFOLD_HAS_VULKAN_RUNNER
-            if (hasGpu) {
-                auto bestKernel = [&](const std::vector<uint8_t>& f, const std::vector<uint8_t>& expect) {
-                    // Keep the GPU busy ~0.5 s first: short isolated submissions run at low clocks.
-                    const auto warmEnd = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
-                    while (std::chrono::steady_clock::now() < warmEnd) {
-                        std::vector<uint8_t> g;
-                        if (!runner.decompressFrame(f, g, nullptr, lim).isOk()) return -1.0;
+                if (hasGpu) {
+                    auto bestKernel = [&](const std::vector<uint8_t>& f, const std::vector<uint8_t>& expect) {
+                        // ~0.5 s of back-to-back work first: short isolated submissions run at low clocks.
+                        const auto warmEnd = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+                        while (std::chrono::steady_clock::now() < warmEnd) {
+                            std::vector<uint8_t> g;
+                            if (!runner.decompressFrame(f, g, nullptr, lim).isOk()) return -1.0;
+                        }
+                        double best = 1e30;
+                        for (int r = 0; r < 5; ++r) {
+                            std::vector<uint8_t> g;
+                            cyfold::gpu::GpuDecodeStats st{};
+                            if (!runner.decompressFrame(f, g, &st, lim).isOk() || g != expect) return -1.0;
+                            best = std::min(best, st.gpuKernelMs);
+                        }
+                        return best;
+                    };
+                    const double ms = bestKernel(frame, data);
+                    gpuGBps = ms > 0.0 ? static_cast<double>(data.size()) / (ms * 1e6) : -1.0;
+                    const size_t req = size_t{1u} << 20u;
+                    if (data.size() >= req) {
+                        const size_t start = ((data.size() - req) / 2u) & ~size_t{0xFFFFu};
+                        std::vector<uint8_t> slice(data.begin() + static_cast<std::ptrdiff_t>(start),
+                                                   data.begin() + static_cast<std::ptrdiff_t>(start + req));
+                        auto sc = cyfold::compress(slice, o);
+                        if (sc.isOk()) latMs = bestKernel(sc.value(), slice);
                     }
-                    double best = 1e30;
-                    for (int r = 0; r < 5; ++r) {
-                        std::vector<uint8_t> g;
-                        cyfold::gpu::GpuDecodeStats st{};
-                        if (!runner.decompressFrame(f, g, &st, lim).isOk() || (verifyGpu && g != expect)) return -1.0;
-                        best = std::min(best, st.gpuKernelMs);
-                    }
-                    return best;
-                };
-                const double ms = bestKernel(frame, data);
-                gpuGBps = ms > 0.0 ? static_cast<double>(data.size()) / (ms * 1e6) : 0.0;
-                const size_t reqSizes[3] = {1u << 20u, 4u << 20u, 16u << 20u};
-                for (int k = 0; k < 3; ++k) {
-                    if (data.size() < reqSizes[k]) continue;
-                    // Streaming request = its own frame, taken from the middle of the corpus.
-                    const size_t start = (data.size() - reqSizes[k]) / 2u & ~size_t{0xFFFFu};
-                    std::vector<uint8_t> slice(data.begin() + static_cast<std::ptrdiff_t>(start),
-                                               data.begin() + static_cast<std::ptrdiff_t>(start + reqSizes[k]));
-                    auto sc = cyfold::compress(slice, o);
-                    if (sc.isOk()) latMs[k] = bestKernel(sc.value(), slice);
                 }
-            }
 #endif
-            const double ratio = static_cast<double>(data.size()) / static_cast<double>(frame.size());
-            std::cout << std::left << std::setw(14) << c.name << std::right << std::fixed << std::setprecision(3)
-                      << std::setw(8) << ratio << std::setprecision(1) << std::setw(11)
-                      << static_cast<double>(data.size()) / (encSec * 1e6) << std::setprecision(2) << std::setw(11)
-                      << static_cast<double>(data.size()) / (best1 * 1e9) << std::setw(11)
-                      << static_cast<double>(data.size()) / (bestN * 1e9) << std::setw(11) << gpuGBps
-                      << std::setprecision(3) << std::setw(12) << latMs[0] << std::setw(12) << latMs[1]
-                      << std::setw(13) << latMs[2] << "\n";
+                const std::string name = std::string(cyfold::profileName(ps.profile)) + " / " + L.name;
+                const double ratio = static_cast<double>(data.size()) / static_cast<double>(frame.size());
+                std::cout << std::left << std::setw(26) << name << std::right << std::fixed << std::setprecision(3)
+                          << std::setw(8) << ratio << std::setprecision(2) << std::setw(11)
+                          << static_cast<double>(data.size()) / (best1 * 1e9) << std::setw(11)
+                          << static_cast<double>(data.size()) / (bestN * 1e9) << std::setw(10) << gpuGBps
+                          << std::setprecision(3) << std::setw(13) << latMs << "\n";
+            }
         }
-        for (uint32_t bs : {65536u, 262144u}) {
-            const uint64_t bytes = independentSubstreamBytes(data, bs);
-            std::cout << "option A (32 independent sub-streams, " << bs / 1024u << "K block, " << bs / 32768u
-                      << "K window): ratio " << std::fixed << std::setprecision(3)
-                      << static_cast<double>(data.size()) / static_cast<double>(bytes) << "\n";
+        if (optionA) {
+            for (uint32_t bs : {65536u, 262144u}) {
+                const uint64_t bytes = independentSubstreamBytes(data, bs);
+                std::cout << "option A (32 independent sub-streams, " << bs / 1024u << "K block): ratio " << std::fixed
+                          << std::setprecision(3) << static_cast<double>(data.size()) / static_cast<double>(bytes) << "\n";
+            }
         }
     }
     return 0;

@@ -1,15 +1,28 @@
 # GPU Decompression (Slang & Vulkan 1.3)
 
-CyFold decodes `.cyfold` frames directly in VRAM using 4 Slang compute shaders (`[numthreads(32, 1, 1)]`, 1 workgroup per independent block):
+CyFold decodes `.cyfold` frames directly in VRAM. Classic-layout frames use 4 Slang compute shaders (`[numthreads(32, 1, 1)]`, 1 workgroup per independent block):
 - `shaders/cyfold/DecodeFast.slang` (`csDecodeFast`)
 - `shaders/cyfold/DecodeRans32.slang` (`csDecodeRans32`)
 - `shaders/cyfold/DecodeStructured.slang` (`csDecodeStructured`)
 - `shaders/cyfold/DecodeTexture.slang` (`csDecodeTexture`)
 
-Format v2 frames (see [ParallelLayout.md](ParallelLayout.md)) use a fifth shader, `shaders/cyfold/DecodeParallelFast.slang`
-(`csDecodeParallelFast`, `[numthreads(128, 1, 1)]`, 15.5 KiB groupshared, no scratch), which decodes each
-block with all 128 threads; the dispatch plan routes every block of a v2 frame to it. The v1 shaders
-reject frames whose version byte is not 1 (error code 16).
+Parallel-layout frames (`FrameLayout::Parallel`, container version 2, see [ParallelLayout.md](ParallelLayout.md))
+use four more shaders, all `[numthreads(128, 1, 1)]` with the same descriptor layout and the shared
+engine `shaders/cyfold/ParallelLzEngine.slang` (~21 KiB groupshared):
+- `DecodeParallelFast.slang` (`csDecodeParallelFast`): StoredRaw + Fast, no scratch.
+- `DecodeParallelBalanced.slang` (`csDecodeParallelBalanced`).
+- `DecodeParallelStructured.slang` / `DecodeParallelTexture.slang` (`csDecodeParallelStructured` /
+  `csDecodeParallelTexture`): the classic sources compiled with `-DCYFOLD_PARALLEL_LAYOUT`.
+
+The dispatch plan routes every block of a parallel-layout frame to them; their per-workgroup scratch
+stride is `5 * (blockSize + 4096)` (`gpuScratchBytesPerBlock`, also reported as
+`GpuDispatchPlan::scratchStrideBytes`), so frames with 64 KiB blocks use the classic 348,160 B. The
+classic shaders reject frames whose version byte is not 1 and the parallel ones frames whose byte is
+not 2 (error code 16). All shaders run on any subgroup size: subgroup operations are used when the
+subgroups are 32-lane warps, a groupshared fallback otherwise (verified on Mesa lavapipe, 8 lanes).
+
+Without `slangc`, configure with `-DCYFOLD_PREBUILT_SHADER_DIR=<dir>` to reuse `Decode*.cs.spv`
+compiled elsewhere (SPIR-V does not depend on the host).
 
 ## Unified Vulkan Descriptor Set Layout (Set 0)
 All 4 shaders share the exact same pipeline layout:

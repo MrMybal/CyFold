@@ -112,7 +112,7 @@ Retain the complete notices. The [vendored manifest](third_party/manifest.json) 
 ## References and links
 
 - [English manual](Documentation/Documentation.html#/en/overview) · [French manual](Documentation/Documentation.html#/fr/overview)
-- [Architecture](docs/Architecture.md) · [Binary format](docs/FormatSpec.md) · [Format v2 (GPU-parallel LZ)](docs/ParallelLayout.md)
+- [Architecture](docs/Architecture.md) · [Binary format](docs/FormatSpec.md) · [Parallel layout (GPU-parallel LZ)](docs/ParallelLayout.md)
 - [GPU integration](docs/GpuDecompression.md) · [Texture RDO](docs/TextureRdo.md)
 - [Consumer contracts](docs/ConsumerHandoff.md)
 - [Repository](https://github.com/MrMybal/CyFold) · [Issue tracker](https://github.com/MrMybal/CyFold/issues)

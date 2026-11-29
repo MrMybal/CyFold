@@ -118,7 +118,8 @@ void printUsage() {
         << cyfold::simdBackendName(cyfold::activeSimdBackend()) << ")\n"
         << "Usage:\n"
         << "  cyfold_cli compress <in> <out> [--profile fast|balanced|structured|texture|auto]\n"
-        << "             [--level 1..9] [--block-size 16384|32768|65536]\n"
+        << "             [--level 1..9] [--layout classic|parallel]\n"
+        << "             [--block-size 16384|32768|65536 (parallel: also 131072|262144)]\n"
         << "             [--stride 2|4|8|16] [--format bc1|bc4|bc5|bc7|astc]\n"
         << "             [--rdo <lambda>] [--min-savings 0..99] [--threads N]\n"
         << "  cyfold_cli decompress <in> <out> [--max-size-mb N] [--threads N]\n"
@@ -152,10 +153,15 @@ int cmdCompress(int argc, char** argv) {
         } else if (arg == "--level") {
             if (!cur.number(arg, 1u, 9u, n)) return 1;
             opts.level = static_cast<uint8_t>(n);
+        } else if (arg == "--layout") {
+            if (!cur.value(arg, v)) return 1;
+            if (v == "classic") opts.frameLayout = cyfold::FrameLayout::Classic;
+            else if (v == "parallel") opts.frameLayout = cyfold::FrameLayout::Parallel;
+            else { std::cerr << "Unknown layout: " << v << " (expected classic or parallel)\n"; return 1; }
         } else if (arg == "--block-size") {
-            if (!cur.number(arg, 16384u, 65536u, n)) return 1;
-            if (!cyfold::isValidBlockSize(static_cast<uint32_t>(n))) {
-                std::cerr << "--block-size must be 16384, 32768 or 65536\n";
+            if (!cur.number(arg, 16384u, cyfold::kParallelLayoutMaxBlockSize, n)) return 1;
+            if (!cyfold::isValidBlockSizeForLayout(static_cast<uint32_t>(n), cyfold::FrameLayout::Parallel)) {
+                std::cerr << "--block-size must be 16384, 32768, 65536, 131072 or 262144\n";
                 return 1;
             }
             opts.blockSize = static_cast<uint32_t>(n);
@@ -215,7 +221,8 @@ int cmdCompress(int argc, char** argv) {
     std::cout << "Compressed " << input.size() << " -> " << res.value().size()
               << " bytes (" << std::fixed << std::setprecision(2) << ratio << "x) in "
               << ms << " ms [profile=" << cyfold::profileName(opts.profile)
-              << ", level=" << static_cast<int>(opts.level) << "]\n";
+              << ", level=" << static_cast<int>(opts.level) << ", layout=" << cyfold::frameLayoutName(opts.frameLayout)
+              << "]\n";
     return 0;
 }
 
@@ -313,6 +320,7 @@ int cmdInspect(int argc, char** argv) {
               << "  Ratio            : " << std::fixed << std::setprecision(2) << ratio << "x\n"
               << "  Profile          : " << cyfold::profileName(info.profile)
               << " (level " << static_cast<int>(info.level) << ")\n"
+              << "  Layout           : " << cyfold::frameLayoutName(info.layout) << "\n"
               << "  BlockSize        : " << info.blockSize << " bytes\n"
               << "  BlockCount       : " << info.blockCount << "\n"
               << "  Modes            : StoredRaw=" << modeCounts[0]
