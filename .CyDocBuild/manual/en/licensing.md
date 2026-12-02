@@ -5,7 +5,7 @@ description: Identify the product license and optional documentation and GPU com
 section: Reference
 parent: overview
 order: 80
-revision: 1
+revision: 2
 previous: troubleshooting
 next:
 ---
@@ -18,7 +18,8 @@ CyFold is distributed under the MIT license, copyright 2026 MrMybal CyberAlien. 
 
 | Component | License | Scope |
 | --- | --- | --- |
-| CyFold Core | MIT | C++20 runtime; no external libraries |
+| CyFold Core | MIT | C++20 runtime; no external libraries when tracing is OFF |
+| CyInsightLib 0.1.0 | MIT | Optional common runtime with `CYFOLD_TRACE=ON` |
 | volk | MIT | Optional Vulkan runner |
 | Vulkan-Headers | Apache-2.0 OR MIT, according to individual headers | Optional Vulkan runner |
 | CyDoc 0.2.0 | MIT | This documentation reader and its generation tools |

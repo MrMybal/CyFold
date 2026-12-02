@@ -5,7 +5,7 @@ description: Identifier la licence du produit et les composants facultatifs GPU 
 section: Référence
 parent: overview
 order: 80
-sourceRevision: 1
+sourceRevision: 2
 previous: troubleshooting
 next:
 ---
@@ -18,7 +18,8 @@ CyFold est distribué sous licence MIT, copyright 2026 MrMybal CyberAlien. Conse
 
 | Composant | Licence | Périmètre |
 | --- | --- | --- |
-| CyFold Core | MIT | Bibliothèque C++20 sans bibliothèque externe |
+| CyFold Core | MIT | Bibliothèque C++20 sans bibliothèque externe quand le suivi est OFF |
+| CyInsightLib 0.1.0 | MIT | Runtime commun facultatif avec `CYFOLD_TRACE=ON` |
 | volk | MIT | Moteur Vulkan facultatif |
 | Vulkan-Headers | Apache-2.0 OR MIT, selon chaque en-tête | Moteur Vulkan facultatif |
 | CyDoc 0.2.0 | MIT | Lecteur de ce manuel et outils de génération |

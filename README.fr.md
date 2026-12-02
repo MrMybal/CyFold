@@ -24,7 +24,7 @@ Bibliothèque autonome de compression C++20 pour le streaming de ressources, les
 
 ## Rôle de CyFold
 
-CyFold découpe l’entrée en blocs indépendants de 16, 32 ou 64 Kio. Restaurez une trame complète, décompressez un bloc choisi ou préparez un dispatch GPU. Le cœur CPU n’a aucune dépendance de bibliothèque externe et la configuration CMake ne télécharge rien.
+CyFold découpe l’entrée en blocs indépendants de 16, 32 ou 64 Kio. Restaurez une trame complète, décompressez un bloc choisi ou préparez un dispatch GPU. Avec le suivi OFF (par défaut), le cœur CPU n’a aucune dépendance de bibliothèque externe et la configuration CMake ne télécharge rien.
 
 | Profil | Données visées | Méthode |
 | --- | --- | --- |
@@ -91,6 +91,16 @@ Remplacez `<slang-sdk>` par un SDK Slang contenant `bin/slangc`. La décompressi
 
 </details>
 
+### Suivi CyInsightLib facultatif
+
+Configurez avec `-DCYFOLD_TRACE=ON` pour instrumenter les codecs, workers, le CLI et le moteur Vulkan de CyFold. La configuration réutilise le runtime CyInsightLib fourni par l’application ou installé, ou récupère la révision GitHub figée du [guide d’intégration](https://github.com/MrMybal/CyInsightLib/blob/main/docs/Integration.md). Les dépendances restent sans instrumentation.
+
+```sh
+build/windows-msvc-gpu/Release/cyfold_cli.exe --trace capture.cytrace compress input.bin sample.cyfold --profile balanced
+```
+
+Le CLI pilote la session facultative ; les consommateurs de la bibliothèque démarrent la session commune de leur application. OFF retire l’instrumentation et la dépendance au runtime. Consultez le [guide du suivi](Documentation/Documentation.html#/fr/tracing) pour la compilation, le déploiement et les captures.
+
 ---
 
 ## Licence
@@ -103,6 +113,7 @@ CyFold utilise la [licence MIT](LICENSE), copyright © 2026 MrMybal CyberAlien.
 | --- | --- | --- |
 | [volk](https://github.com/zeux/volk) | [MIT](third_party/licenses/volk.LICENSE.md) | Moteur Vulkan facultatif ; absent du cœur |
 | [Vulkan-Headers](https://github.com/KhronosGroup/Vulkan-Headers) | [Apache-2.0 OR MIT, selon l’en-tête](third_party/licenses/vulkan-headers.LICENSE.md) | Moteur Vulkan facultatif |
+| [CyInsightLib 0.1.0](https://github.com/MrMybal/CyInsightLib) | [MIT](https://github.com/MrMybal/CyInsightLib/blob/fc67532b4e4d4a848820e537b594ccb003ef3895/LICENSE) | Runtime partagé facultatif, seulement avec `CYFOLD_TRACE=ON` |
 | [CyDoc 0.2.0](https://github.com/MrMybal/CyDoc) | [MIT](Documentation/DocData/CyDoc.LICENSE.txt) | Lecteur documentaire et génération |
 | [marked](https://github.com/markedjs/marked), [PrismJS](https://github.com/PrismJS/prism), [esbuild](https://github.com/evanw/esbuild) | [Notices MIT](Documentation/DocData/THIRD_PARTY_NOTICES.txt) | Génération documentaire ; indépendante du cœur |
 | [TypeScript](https://github.com/microsoft/TypeScript) | [Apache-2.0](https://github.com/microsoft/TypeScript/blob/main/LICENSE.txt) | Compilation des outils CyDoc |

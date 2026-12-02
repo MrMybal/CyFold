@@ -1,11 +1,21 @@
 @PACKAGE_INIT@
 
 include(CMakeFindDependencyMacro)
+set(CyFold_TRACE_ENABLED @CYFOLD_TRACE@)
+if(CyFold_TRACE_ENABLED AND NOT TARGET CyInsightLib::CyInsightLib)
+    find_dependency(CyInsightLib 0.1.0 CONFIG)
+endif()
 if(@CYFOLD_HAS_CYKIVE_BRIDGE@)
     find_dependency(CyKive CONFIG QUIET)
 endif()
 
 include("${CMAKE_CURRENT_LIST_DIR}/CyFoldTargets.cmake")
+if(CyFold_TRACE_ENABLED)
+    # Bind the imported policy to the application's installed runtime without
+    # exporting or installing a fetched build-tree copy of that runtime.
+    set_property(TARGET CyFold::Trace PROPERTY
+        INTERFACE_LINK_LIBRARIES CyInsightLib::CyInsightLib)
+endif()
 include("${CMAKE_CURRENT_LIST_DIR}/SlangShaders.cmake")
 
 get_filename_component(_cyfold_prefix "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)

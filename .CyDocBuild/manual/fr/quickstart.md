@@ -5,14 +5,14 @@ description: Compiler la bibliothèque et restaurer un fichier avec le CLI.
 section: Guides
 parent: overview
 order: 10
-sourceRevision: 1
+sourceRevision: 2
 previous: overview
 next: profiles
 ---
 
 ## Compiler les sources {#build}
 
-Vous avez besoin de CMake 3.24+ et d’un compilateur C++20. Les préréglages Windows utilisent Visual Studio 2022 et ses outils C++. Le préréglage Unix utilise Ninja et GCC ou Clang. Slang et Vulkan sont facultatifs pour une compilation CPU. La configuration CMake ne télécharge aucune dépendance.
+Vous avez besoin de CMake 3.24+ et d’un compilateur C++20. Les préréglages Windows utilisent Visual Studio 2022 et ses outils C++. Le préréglage Unix utilise Ninja et GCC ou Clang. Slang et Vulkan sont facultatifs pour une compilation CPU. Par défaut (`CYFOLD_TRACE=OFF`), la configuration ne télécharge aucune dépendance. Le [suivi facultatif](doc:tracing#build) peut récupérer CyInsightLib si aucune cible commune ni aucun paquet ne sont fournis.
 
 ```sh
 git clone https://github.com/MrMybal/CyFold.git

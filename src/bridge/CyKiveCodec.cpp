@@ -1,3 +1,5 @@
+#include "core/Trace.h"
+
 #include "cyfold/bridge/CyKiveCodec.h"
 
 #include "cyfold/codec/FrameCodec.h"
@@ -8,6 +10,7 @@ namespace cyfold::bridge {
 cykive::Status CyKiveCompressionCodec::compress(
     std::span<const uint8_t> input,
     std::vector<uint8_t>& output) const {
+    CYFOLD_TRACE_SCOPE("CyFold.CyKive.Compress");
     auto res = cyfold::compress(input, options_);
     if (!res.isOk()) {
         return cykive::Status::error(
@@ -23,6 +26,7 @@ cykive::Status CyKiveCompressionCodec::decompress(
     uint64_t expectedUncompressedSize,
     std::vector<uint8_t>& output,
     const cykive::ReadLimits& limits) const {
+    CYFOLD_TRACE_SCOPE("CyFold.CyKive.Decompress");
     if (expectedUncompressedSize > limits.maxTotalAllocationBytes) {
         return cykive::Status::error(
             cykive::ErrorCode::AllocationLimitExceeded,

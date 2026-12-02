@@ -11,6 +11,7 @@ include(CMakePackageConfigHelpers)
 include(CTest)
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/SimdTargets.cmake")
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/SlangShaders.cmake")
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/CyFoldTracing.cmake")
 
 option(CYFOLD_BUILD_TESTS "Build CyFold unit and regression tests" OFF)
 option(CYFOLD_BUILD_GPU_TESTS "Build CyFold Vulkan 1.3 headless GPU parity tests" OFF)
@@ -21,6 +22,7 @@ option(CYFOLD_BUILD_CYKIVE_BRIDGE "Build optional CyFold::CyKiveCodec bridge if 
 option(CYFOLD_SANITIZE_ADDRESS "Enable AddressSanitizer (and UBSan where supported)" OFF)
 
 function(cyfold_apply_compiler_flags TARGET_NAME)
+    cyfold_instrument_target(${TARGET_NAME})
     target_compile_features(${TARGET_NAME} PUBLIC cxx_std_20)
     set_target_properties(${TARGET_NAME} PROPERTIES
         CXX_STANDARD 20
@@ -102,7 +104,7 @@ add_library(CyFold::CyFold ALIAS cyfold)
 set_target_properties(cyfold PROPERTIES EXPORT_NAME CyFold)
 target_link_libraries(cyfold INTERFACE cyfold_core cyfold_gpu_shaders)
 
-set(CYFOLD_EXPORT_TARGETS cyfold_core cyfold_gpu_shaders cyfold)
+set(CYFOLD_EXPORT_TARGETS cyfold_core cyfold_gpu_shaders cyfold cyfold_trace)
 set(CYFOLD_HAS_CYKIVE_BRIDGE FALSE)
 
 # ---------------------------------------------------------------------------
@@ -281,6 +283,22 @@ if(CYFOLD_BUILD_TESTS OR CYFOLD_BUILD_GPU_TESTS)
     endfunction()
 
     if(CYFOLD_BUILD_TESTS)
+        # This executable deliberately links neither CyFold nor CyInsightLib.
+        # OFF macros must compile out even nonexistent symbols and side effects.
+        add_executable(cyfold_trace_disabled tests/TraceDisabled.cpp)
+        target_compile_features(cyfold_trace_disabled PRIVATE cxx_std_20)
+        target_include_directories(cyfold_trace_disabled PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+        target_compile_definitions(cyfold_trace_disabled PRIVATE CYFOLD_TRACE_ENABLED=0)
+        add_test(NAME cyfold_trace_disabled COMMAND cyfold_trace_disabled)
+        if(CYFOLD_TRACE)
+            cyfold_add_test(cyfold_trace_regression tests/TraceRegression.cpp CyInsightLib::Trace)
+            if(CYFOLD_BUILD_GPU_TESTS AND TARGET cyfold_compiled_shaders)
+                target_link_libraries(cyfold_trace_regression PRIVATE CyFold::VulkanRunner)
+                target_compile_definitions(cyfold_trace_regression PRIVATE
+                    CYFOLD_TRACE_TEST_GPU=1 CYFOLD_SHADER_BINARY_DIR="${_cyfold_shader_out_dir}")
+                add_dependencies(cyfold_trace_regression cyfold_compiled_shaders)
+            endif()
+        endif()
         cyfold_add_test(cyfold_contracts tests/Contracts.cpp)
         cyfold_add_test(cyfold_fast_regression tests/FastRegression.cpp)
         cyfold_add_test(cyfold_balanced_rans_regression tests/BalancedRansRegression.cpp)
@@ -358,6 +376,13 @@ if(CYFOLD_BUILD_CLI)
         add_dependencies(cyfold_cli cyfold_compiled_shaders)
     else()
         target_compile_definitions(cyfold_cli PRIVATE CYFOLD_HAS_VULKAN_RUNNER=0)
+    endif()
+    if(CYFOLD_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
+        add_test(NAME cyfold_trace_cli COMMAND ${CMAKE_COMMAND}
+            "-DCLI=$<TARGET_FILE:cyfold_cli>"
+            "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/trace-cli-$<CONFIG>"
+            "-DTRACE_ENABLED=${CYFOLD_TRACE}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/TraceCli.cmake")
     endif()
 endif()
 

@@ -1,3 +1,5 @@
+#include "core/Trace.h"
+
 #include "cyfold/codec/StructuredCodec.h"
 
 #include "../core/FixedMath.h"
@@ -200,6 +202,7 @@ double estimateCompressedBytesFast(std::span<const uint8_t> data) noexcept {
 } // namespace
 
 void byteShuffle(std::span<const uint8_t> src, std::span<uint8_t> dst, uint32_t stride) noexcept {
+    CYFOLD_TRACE_SCOPE("CyFold.ByteShuffle");
     if (src.empty() || dst.size() < src.size() || !isValidStructuredStride(stride)) {
         return;
     }
@@ -226,6 +229,7 @@ void byteShuffle(std::span<const uint8_t> src, std::span<uint8_t> dst, uint32_t 
 }
 
 void byteUnshuffle(std::span<const uint8_t> src, std::span<uint8_t> dst, uint32_t stride) noexcept {
+    CYFOLD_TRACE_SCOPE("CyFold.ByteUnshuffle");
     if (src.empty() || dst.size() < src.size() || !isValidStructuredStride(stride)) {
         return;
     }
@@ -252,6 +256,7 @@ void byteUnshuffle(std::span<const uint8_t> src, std::span<uint8_t> dst, uint32_
 }
 
 void deltaZigZagEncode(std::span<const uint8_t> src, std::span<uint8_t> dst, uint32_t stride) noexcept {
+    CYFOLD_TRACE_SCOPE("CyFold.DeltaZigZag.Encode");
     const size_t n = src.size();
     if (n == 0u || dst.size() < n) {
         return;
@@ -305,6 +310,7 @@ void deltaZigZagEncode(std::span<const uint8_t> src, std::span<uint8_t> dst, uin
 }
 
 void deltaZigZagDecode(std::span<const uint8_t> src, std::span<uint8_t> dst, uint32_t stride) noexcept {
+    CYFOLD_TRACE_SCOPE("CyFold.DeltaZigZag.Decode");
     const size_t n = src.size();
     if (n == 0u || dst.size() < n) {
         return;
@@ -354,6 +360,7 @@ void deltaZigZagDecode(std::span<const uint8_t> src, std::span<uint8_t> dst, uin
 }
 
 void bitPackRleEncode(std::span<const uint8_t> src, uint32_t stride, std::vector<uint8_t>& out) {
+    CYFOLD_TRACE_SCOPE("CyFold.BitPackRle.Encode");
     out.clear();
     if (stride != 2u && stride != 4u) {
         out.assign(src.begin(), src.end());
@@ -428,6 +435,7 @@ Status bitPackRleDecode(
     std::span<const uint8_t> src,
     uint32_t stride,
     std::span<uint8_t> dst) {
+    CYFOLD_TRACE_SCOPE("CyFold.BitPackRle.Decode");
     if (stride != 2u && stride != 4u) {
         if (src.size() != dst.size()) {
             return Status::error(ErrorCode::OutputSizeMismatch, "BitPackRle raw fallback size mismatch");
@@ -551,6 +559,7 @@ Status encodeStructuredBlock(
     std::vector<uint8_t>& outPayload,
     uint8_t& outFilterMask,
     uint8_t& outStride) {
+    CYFOLD_TRACE_SCOPE("CyFold.Structured.Encode");
     if (input.size() > maxBlockSizeForLayout(options.frameLayout)) {
         return Status::error(ErrorCode::InvalidArgument, "Structured block exceeds the layout's block size");
     }
@@ -638,6 +647,7 @@ Status decodeStructuredBlock(
     std::span<const uint8_t> payload,
     std::span<uint8_t> output,
     FrameLayout layout) {
+    CYFOLD_TRACE_SCOPE("CyFold.Structured.Decode");
     if (payload.size() < sizeof(gpu::StructuredBlockHeader)) {
         return Status::error(ErrorCode::TruncatedInput, "Structured block shorter than header");
     }

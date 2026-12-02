@@ -1,3 +1,5 @@
+#include "core/Trace.h"
+
 #include "cyfold/codec/ParallelFastCodec.h"
 
 #include <algorithm>
@@ -238,6 +240,7 @@ Status encodeParallelFastBlock(
     std::span<const uint8_t> input,
     uint8_t level,
     std::vector<uint8_t>& outPayload) {
+    CYFOLD_TRACE_SCOPE("CyFold.ParallelFast.Encode");
     if (input.empty() || input.size() > gpu::kParallelLayoutMaxBlockBytes) {
         return Status::error(ErrorCode::InvalidArgument, "Parallel Fast block input must be 1..262144 bytes");
     }
@@ -263,6 +266,7 @@ Status encodeParallelFastBlock(
 Status decodeParallelFastBlock(
     std::span<const uint8_t> payload,
     std::span<uint8_t> output) {
+    CYFOLD_TRACE_SCOPE("CyFold.ParallelFast.Decode");
     if (payload.size() < kHeaderBytes) {
         return Status::error(ErrorCode::TruncatedInput, "Parallel Fast block shorter than header");
     }

@@ -1,4 +1,5 @@
 #include "cyfold/core/JobSystem.h"
+#include "core/Trace.h"
 
 #include <algorithm>
 #include <atomic>
@@ -42,6 +43,7 @@ struct DefaultJobSystem::Pool {
                 break;
             }
             try {
+                CYFOLD_TRACE_SCOPE("CyFold.Job");
                 (*task)(idx);
             } catch (...) {
                 std::lock_guard<std::mutex> lk(errorMutex);
@@ -56,6 +58,7 @@ struct DefaultJobSystem::Pool {
     // `seen` starts at the generation current when the thread was created, so a worker added by a
     // later call never mistakes an already finished batch for new work.
     void workerMain(uint64_t seen) noexcept {
+        CYFOLD_TRACE_THREAD_NAME("CyFold worker");
         for (;;) {
             {
                 std::unique_lock<std::mutex> lk(mutex);
@@ -113,6 +116,8 @@ DefaultJobSystem::DefaultJobSystem(uint32_t maxThreads) noexcept {
 DefaultJobSystem::~DefaultJobSystem() = default;
 
 void DefaultJobSystem::parallelFor(uint32_t count, const std::function<void(uint32_t)>& taskFn) {
+    CYFOLD_TRACE_SCOPE("CyFold.ParallelFor");
+    CYFOLD_TRACE_VALUE(jobCount, count);
     if (count == 0u) {
         return;
     }
@@ -122,6 +127,7 @@ void DefaultJobSystem::parallelFor(uint32_t count, const std::function<void(uint
         std::exception_ptr firstError;
         for (uint32_t i = 0u; i < count; ++i) {
             try {
+                CYFOLD_TRACE_SCOPE("CyFold.Job");
                 taskFn(i);
             } catch (...) {
                 if (!firstError) {

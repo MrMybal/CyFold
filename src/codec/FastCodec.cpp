@@ -1,3 +1,5 @@
+#include "core/Trace.h"
+
 #include "cyfold/codec/FastCodec.h"
 
 #include <algorithm>
@@ -53,6 +55,7 @@ Status encodeFastBlock(
     std::span<const uint8_t> input,
     uint8_t level,
     std::vector<uint8_t>& outPayload) {
+    CYFOLD_TRACE_SCOPE("CyFold.Fast.Encode");
     if (input.size() > kMaxBlockSize) {
         return Status::error(ErrorCode::InvalidArgument, "Fast block input exceeds 64 KB");
     }
@@ -224,6 +227,7 @@ Status encodeFastBlock(
 Status decodeFastBlock(
     std::span<const uint8_t> payload,
     std::span<uint8_t> output) {
+    CYFOLD_TRACE_SCOPE("CyFold.Fast.Decode");
     switch (activeSimdBackend()) {
 #if defined(CYFOLD_HAS_AVX512_TU)
         case SimdBackend::Avx512:

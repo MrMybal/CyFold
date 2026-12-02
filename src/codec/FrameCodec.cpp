@@ -1,3 +1,5 @@
+#include "core/Trace.h"
+
 #include "cyfold/codec/FrameCodec.h"
 
 #include <algorithm>
@@ -140,6 +142,7 @@ Status encodeBlock(
     uint8_t& outSubMode,
     uint8_t& outParam0,
     uint8_t& outParam1) {
+    CYFOLD_TRACE_SCOPE("CyFold.SelectCodec");
     outSubMode = 0u;
     outParam0 = 0u;
     outParam1 = 0u;
@@ -462,6 +465,7 @@ Status decodeOneBlock(
     std::span<const uint8_t> payload,
     std::span<uint8_t> outSlice,
     const DecodeLimits& limits) {
+    CYFOLD_TRACE_SCOPE("CyFold.DecodeOneBlock");
     const gpu::BlockDesc& desc = info.blocks[bi];
     Status st = detail::decodeBlockPayload(payload, desc, outSlice, info.layout);
     if (!st.isOk()) {
@@ -482,6 +486,9 @@ Result<size_t> decompressFrameInto(
     std::span<uint8_t> output,
     const DecodeLimits& limits,
     IJobSystem* jobs) {
+    CYFOLD_TRACE_SCOPE("CyFold.DecodeFrame");
+    CYFOLD_TRACE_VALUE(decompressInputBytes, compressed.size());
+    CYFOLD_TRACE_VALUE(blockCount, info.blockCount);
     if (output.size() < info.uncompressedSize) {
         return Status::error(ErrorCode::OutputBufferTooSmall, "Output buffer smaller than uncompressedSize");
     }
@@ -525,6 +532,7 @@ Result<size_t> decompressFrameInto(
         }
     }
 
+    CYFOLD_TRACE_VALUE(decompressOutputBytes, info.uncompressedSize);
     return static_cast<size_t>(info.uncompressedSize);
 }
 
@@ -533,12 +541,18 @@ Result<size_t> decompressFrameInto(
 Result<FrameInfo> inspectFrame(
     std::span<const uint8_t> compressed,
     const DecodeLimits& limits) {
-    return parseFrame(compressed, compressed.size(), limits);
+    CYFOLD_TRACE_SCOPE("CyFold.InspectFrame");
+    auto result = parseFrame(compressed, compressed.size(), limits);
+    if (!result.isOk()) {
+        CYFOLD_TRACE_LOG(Error, "CyFold.Frame", result.status().message.c_str());
+    }
+    return result;
 }
 
 Result<size_t> frameDirectoryBytes(
     std::span<const uint8_t> header,
     const DecodeLimits& limits) {
+    CYFOLD_TRACE_SCOPE("CyFold.DirectoryBytes");
     gpu::FrameHeader hdr{};
     // Total frame size is not known yet: validate the header against the largest possible frame.
     Status st = validateFrameHeader(header, (std::numeric_limits<uint64_t>::max)(), limits, hdr);
@@ -553,6 +567,7 @@ Result<FrameInfo> inspectFrameDirectory(
     std::span<const uint8_t> headerAndDirectory,
     uint64_t totalFrameBytes,
     const DecodeLimits& limits) {
+    CYFOLD_TRACE_SCOPE("CyFold.InspectDirectory");
     return parseFrame(headerAndDirectory, totalFrameBytes, limits);
 }
 
@@ -562,6 +577,7 @@ Result<size_t> decodeBlock(
     std::span<const uint8_t> blockPayload,
     std::span<uint8_t> blockOutput,
     const DecodeLimits& limits) {
+    CYFOLD_TRACE_SCOPE("CyFold.DecodeBlock");
     if (blockIndex >= info.blockCount || blockIndex >= info.blocks.size()) {
         return Status::error(ErrorCode::InvalidBlockIndex, "Block index out of range");
     }
@@ -585,6 +601,7 @@ Result<size_t> decompressBlock(
     uint32_t blockIndex,
     std::span<uint8_t> blockOutput,
     const DecodeLimits& limits) {
+    CYFOLD_TRACE_SCOPE("CyFold.DecompressBlock");
     if (blockIndex >= info.blockCount || blockIndex >= info.blocks.size()) {
         return Status::error(ErrorCode::InvalidBlockIndex, "Block index out of range");
     }
@@ -600,6 +617,8 @@ Result<size_t> decompressBlock(
 Result<std::vector<uint8_t>> compress(
     std::span<const uint8_t> input,
     const CompressOptions& options) {
+    CYFOLD_TRACE_SCOPE("CyFold.Compress");
+    CYFOLD_TRACE_VALUE(compressInputBytes, input.size());
     if (!isValidFrameLayout(options.frameLayout)) {
         return Status::error(ErrorCode::InvalidArgument, "Unknown frameLayout");
     }
@@ -846,6 +865,7 @@ Result<std::vector<uint8_t>> compress(
         writeCursor += alignUp4(eb.payload.size());
     }
 
+    CYFOLD_TRACE_VALUE(compressOutputBytes, out.size());
     return out;
 }
 
@@ -853,6 +873,7 @@ Result<size_t> compressToBuffer(
     std::span<const uint8_t> input,
     std::span<uint8_t> output,
     const CompressOptions& options) {
+    CYFOLD_TRACE_SCOPE("CyFold.CompressToBuffer");
     auto res = compress(input, options);
     if (!res.isOk()) {
         return res.status();
@@ -872,6 +893,7 @@ Result<size_t> decompressBlock(
     uint32_t blockIndex,
     std::span<uint8_t> blockOutput,
     const DecodeLimits& limits) {
+    CYFOLD_TRACE_SCOPE("CyFold.DecompressBlock");
     auto infoRes = inspectFrame(compressed, limits);
     if (!infoRes.isOk()) {
         return infoRes.status();
@@ -883,6 +905,7 @@ Result<size_t> decompressToBuffer(
     std::span<const uint8_t> compressed,
     std::span<uint8_t> output,
     const DecodeLimits& limits) {
+    CYFOLD_TRACE_SCOPE("CyFold.DecompressToBuffer");
     auto infoRes = inspectFrame(compressed, limits);
     if (!infoRes.isOk()) {
         return infoRes.status();
@@ -895,6 +918,7 @@ Result<size_t> decompressToBuffer(
     std::span<uint8_t> output,
     const DecodeLimits& limits,
     IJobSystem& jobs) {
+    CYFOLD_TRACE_SCOPE("CyFold.DecompressToBuffer");
     auto infoRes = inspectFrame(compressed, limits);
     if (!infoRes.isOk()) {
         return infoRes.status();
@@ -905,6 +929,7 @@ Result<size_t> decompressToBuffer(
 Result<std::vector<uint8_t>> decompress(
     std::span<const uint8_t> compressed,
     const DecodeLimits& limits) {
+    CYFOLD_TRACE_SCOPE("CyFold.Decompress");
     auto infoRes = inspectFrame(compressed, limits);
     if (!infoRes.isOk()) {
         return infoRes.status();

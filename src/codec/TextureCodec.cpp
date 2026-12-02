@@ -1,3 +1,5 @@
+#include "core/Trace.h"
+
 #include "cyfold/codec/TextureCodec.h"
 
 #include "../core/Scratch.h"
@@ -268,6 +270,7 @@ void textureSplitStreams(
     TextureFormat format,
     std::span<const uint8_t> src,
     std::span<uint8_t> dst) noexcept {
+    CYFOLD_TRACE_SCOPE("CyFold.Texture.Split");
     const size_t n = src.size();
     if (n == 0u || dst.size() < n) {
         return;
@@ -352,6 +355,7 @@ void textureReassembleStreams(
     TextureFormat format,
     std::span<const uint8_t> src,
     std::span<uint8_t> dst) noexcept {
+    CYFOLD_TRACE_SCOPE("CyFold.Texture.Reassemble");
     const size_t n = src.size();
     if (n == 0u || dst.size() < n) {
         return;
@@ -437,6 +441,7 @@ void preconditionTextureRdo(
     std::span<const uint8_t> input,
     float rdoLambda,
     std::vector<uint8_t>& output) {
+    CYFOLD_TRACE_SCOPE("CyFold.Texture.RDO");
     output.assign(input.begin(), input.end());
     if (rdoLambda <= 0.0f) {
         return;
@@ -699,6 +704,7 @@ Status encodeTextureBlock(
     const CompressOptions& options,
     std::vector<uint8_t>& outPayload,
     uint8_t& outFormatId) {
+    CYFOLD_TRACE_SCOPE("CyFold.Texture.Encode");
     if (input.size() > maxBlockSizeForLayout(options.frameLayout)) {
         return Status::error(ErrorCode::InvalidArgument, "Texture block exceeds the layout's block size");
     }
@@ -753,6 +759,7 @@ Status decodeTextureBlock(
     std::span<const uint8_t> payload,
     std::span<uint8_t> output,
     FrameLayout layout) {
+    CYFOLD_TRACE_SCOPE("CyFold.Texture.Decode");
     if (!isValidFrameLayout(layout)) {
         return Status::error(ErrorCode::UnsupportedVersion, "Unsupported .cyfold frame layout");
     }

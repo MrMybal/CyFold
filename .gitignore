@@ -34,3 +34,4 @@ Thumbs.db
 .CyDocBuild/.npm-cache/
 docs/ExecutionPlan.md
 .claude/
+*.cytrace

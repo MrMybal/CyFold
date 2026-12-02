@@ -5,14 +5,14 @@ description: Build the library and restore a file with the command-line tool.
 section: Guides
 parent: overview
 order: 10
-revision: 1
+revision: 2
 previous: overview
 next: profiles
 ---
 
 ## Build from source {#build}
 
-You need CMake 3.24+ and a C++20 compiler. The Windows presets use Visual Studio 2022 with its C++ workload. The Unix preset uses Ninja and GCC or Clang. Slang and Vulkan are optional for a CPU-only build. No dependencies are downloaded during CMake configuration.
+You need CMake 3.24+ and a C++20 compiler. The Windows presets use Visual Studio 2022 with its C++ workload. The Unix preset uses Ninja and GCC or Clang. Slang and Vulkan are optional for a CPU-only build. Default builds (`CYFOLD_TRACE=OFF`) configure without dependency downloads. [Optional tracing](doc:tracing#build) can fetch CyInsightLib when no shared target or package is supplied.
 
 ```sh
 git clone https://github.com/MrMybal/CyFold.git

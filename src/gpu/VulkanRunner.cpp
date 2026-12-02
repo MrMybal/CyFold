@@ -1,3 +1,5 @@
+#include "core/Trace.h"
+
 #include "cyfold/gpu/VulkanRunner.h"
 
 #include <volk.h>
@@ -71,10 +73,12 @@ std::string vkResultText(VkResult r) {
 }
 
 Status vkError(const char* what, VkResult r) {
+    CYFOLD_TRACE_LOG(Error, "CyFold.Vulkan", what);
     return Status::error(ErrorCode::GpuError, std::string(what) + " failed: " + vkResultText(r));
 }
 
 Result<std::vector<uint32_t>> readSpvFile(const std::filesystem::path& path) {
+    CYFOLD_TRACE_SCOPE("CyFold.Vulkan.ReadShader");
     std::ifstream ifs(path, std::ios::binary | std::ios::ate);
     if (!ifs.is_open()) {
         return Status::error(ErrorCode::IoError, "Failed to open SPIR-V file: " + path.string());
@@ -152,9 +156,11 @@ struct VulkanRunner::Impl {
         }
         std::lock_guard<std::mutex> lock(self->logMutex);
         if ((severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) != 0) {
+            CYFOLD_TRACE_LOG(Error, "CyFold.Vulkan.Validation", callbackData->pMessage);
             ++self->validationErrors;
             self->validationMsgs.emplace_back(std::string("[ERROR] ") + callbackData->pMessage);
         } else if ((severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT) != 0) {
+            CYFOLD_TRACE_LOG(Warning, "CyFold.Vulkan.Validation", callbackData->pMessage);
             self->validationMsgs.emplace_back(std::string("[WARN] ") + callbackData->pMessage);
         }
         return VK_FALSE;
@@ -408,6 +414,7 @@ VulkanRunner::~VulkanRunner() {
 }
 
 Status VulkanRunner::initialize(const VulkanRunnerConfig& config) {
+    CYFOLD_TRACE_SCOPE("CyFold.Vulkan.Initialize");
     shutdown();
     impl_->lost = false;
     impl_->validationActive = false;
@@ -756,6 +763,7 @@ Status VulkanRunner::initialize(const VulkanRunnerConfig& config) {
 }
 
 void VulkanRunner::shutdown() noexcept {
+    CYFOLD_TRACE_SCOPE("CyFold.Vulkan.Shutdown");
     if (impl_ == nullptr) {
         return;
     }
@@ -857,6 +865,7 @@ Status VulkanRunner::decompressFrame(
     std::vector<uint8_t>& outDecoded,
     GpuDecodeStats* outStats,
     const DecodeLimits& limits) {
+    CYFOLD_TRACE_SCOPE("CyFold.Vulkan.Decompress");
     outDecoded.clear();
     if (outStats != nullptr) {
         *outStats = GpuDecodeStats{};
@@ -1129,7 +1138,7 @@ Status VulkanRunner::decompressFrame(
         return st;
     }
 
-    if (outStats != nullptr && useTimestamps) {
+    if ((outStats != nullptr || CYFOLD_TRACE_ENABLED) && useTimestamps) {
         uint64_t timestamps[2] = {0ULL, 0ULL};
         const VkResult qRes = vkGetQueryPoolResults(
             impl_->device, impl_->queryPool, 0u, 2u,
@@ -1140,10 +1149,22 @@ Status VulkanRunner::decompressFrame(
             const double ns = static_cast<double>(timestamps[1] - timestamps[0]) *
                               static_cast<double>(impl_->deviceProps.limits.timestampPeriod) /
                               static_cast<double>(impl_->benchmarkRepeats);
-            outStats->gpuKernelMs = ns * 1e-6;
+            CYFOLD_TRACE_VALUE(gpuKernelMs, ns * 1e-6);
+            // Device timestamps are not calibrated to the CPU clock. Keep the
+            // actual measured device interval unaligned rather than inventing a CPU start.
+#if CYFOLD_TRACE_ENABLED
+            static const cyi::GpuQueue traceQueue{"CyFold Vulkan compute"};
+            const double period = static_cast<double>(impl_->deviceProps.limits.timestampPeriod);
+            CYFOLD_TRACE_GPU_ZONE("CyFold.Vulkan.Compute", traceQueue, cyi::NoFrame,
+                static_cast<uint64_t>(static_cast<double>(timestamps[0]) * period),
+                static_cast<uint64_t>(static_cast<double>(timestamps[1]) * period));
+#endif
             const double sec = ns * 1e-9;
-            outStats->gpuThroughputGBps =
-                (sec > 0.0) ? (static_cast<double>(plan.exactUncompressedBytes) / (sec * 1e9)) : 0.0;
+            if (outStats != nullptr) {
+                outStats->gpuKernelMs = ns * 1e-6;
+                outStats->gpuThroughputGBps =
+                    (sec > 0.0) ? (static_cast<double>(plan.exactUncompressedBytes) / (sec * 1e9)) : 0.0;
+            }
         }
     }
 

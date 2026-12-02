@@ -1,3 +1,5 @@
+#include "core/Trace.h"
+
 #include "cyfold/gpu/GpuDispatchDesc.h"
 
 #include <algorithm>
@@ -28,6 +30,7 @@ Result<GpuDispatchPlan> buildGpuDispatchPlan(
     std::span<const uint8_t> compressedFrame,
     const DecodeLimits& limits,
     const GpuPlanOptions& options) noexcept {
+    CYFOLD_TRACE_SCOPE("CyFold.GPU.Plan");
     auto infoRes = inspectFrame(compressedFrame, limits);
     if (!infoRes.isOk()) {
         return infoRes.status();
@@ -39,6 +42,7 @@ Result<GpuDispatchPlan> buildGpuDispatchPlanFromInfo(
     std::span<const uint8_t> compressedFrame,
     const FrameInfo& info,
     const GpuPlanOptions& options) noexcept {
+    CYFOLD_TRACE_SCOPE("CyFold.GPU.PlanFromInfo");
     if (info.blocks.size() != static_cast<size_t>(info.blockCount)) {
         return Status::error(ErrorCode::InvalidArgument, "FrameInfo block directory size != blockCount");
     }
@@ -150,6 +154,8 @@ Result<GpuDispatchPlan> buildGpuDispatchPlanFromInfo(
         plan.groupCountY = front.groupCountY;
         plan.groupCountZ = front.groupCountZ;
     }
+    CYFOLD_TRACE_VALUE(dispatchCount, plan.dispatches.size());
+    CYFOLD_TRACE_VALUE(scratchBytes, plan.requiredScratchBytes);
     return plan;
 }
 

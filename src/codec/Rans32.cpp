@@ -1,3 +1,5 @@
+#include "core/Trace.h"
+
 #include "cyfold/codec/Rans32.h"
 
 #include <algorithm>
@@ -224,6 +226,7 @@ Status parseRans32HeaderAndTable(
 Status encodeRans32(
     std::span<const uint8_t> symbols,
     std::vector<uint8_t>& outStream) {
+    CYFOLD_TRACE_SCOPE("CyFold.Rans32.Encode");
     const uint32_t n = static_cast<uint32_t>(symbols.size());
     if (n == 0u) {
         outStream.resize(sizeof(gpu::Rans32Header));
@@ -372,6 +375,7 @@ Status encodeRans32(
 Status decodeRans32(
     std::span<const uint8_t> encoded,
     std::span<uint8_t> output) {
+    CYFOLD_TRACE_SCOPE("CyFold.Rans32.Decode");
     switch (activeSimdBackend()) {
 #if defined(CYFOLD_HAS_AVX512_TU)
         case SimdBackend::Avx512:

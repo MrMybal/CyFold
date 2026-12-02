@@ -24,7 +24,7 @@ A standalone C++20 compression library for asset streaming, numerical arrays and
 
 ## What CyFold does
 
-CyFold splits input into independent 16, 32 or 64 KiB blocks. Restore a complete frame, decode a selected block or prepare a GPU dispatch plan. The CPU core has no external library dependencies and CMake configuration performs no network downloads.
+CyFold splits input into independent 16, 32 or 64 KiB blocks. Restore a complete frame, decode a selected block or prepare a GPU dispatch plan. With tracing OFF (the default), the CPU core has no external library dependencies and CMake configuration performs no network downloads.
 
 | Profile | Intended data | Method |
 | --- | --- | --- |
@@ -91,6 +91,16 @@ Replace `<slang-sdk>` with a Slang SDK containing `bin/slangc`. Runtime decoding
 
 </details>
 
+### Optional CyInsightLib tracing
+
+Configure with `-DCYFOLD_TRACE=ON` to instrument CyFold's own codecs, workers, CLI and Vulkan runner. The build reuses an application-provided or installed CyInsightLib runtime, or fetches the pinned GitHub revision from the [integration guide](https://github.com/MrMybal/CyInsightLib/blob/main/docs/Integration.md). Dependencies remain uninstrumented.
+
+```sh
+build/windows-msvc-gpu/Release/cyfold_cli.exe --trace capture.cytrace compress input.bin sample.cyfold --profile balanced
+```
+
+The CLI owns the optional session; library consumers start their application's shared session. OFF removes the instrumentation and the runtime dependency. See the [tracing guide](Documentation/Documentation.html#/en/tracing) for build, deployment and capture details.
+
 ---
 
 ## License
@@ -103,6 +113,7 @@ CyFold uses the [MIT license](LICENSE), copyright © 2026 MrMybal CyberAlien.
 | --- | --- | --- |
 | [volk](https://github.com/zeux/volk) | [MIT](third_party/licenses/volk.LICENSE.md) | Optional Vulkan runner; not used by Core |
 | [Vulkan-Headers](https://github.com/KhronosGroup/Vulkan-Headers) | [Apache-2.0 OR MIT, per header](third_party/licenses/vulkan-headers.LICENSE.md) | Optional Vulkan runner |
+| [CyInsightLib 0.1.0](https://github.com/MrMybal/CyInsightLib) | [MIT](https://github.com/MrMybal/CyInsightLib/blob/fc67532b4e4d4a848820e537b594ccb003ef3895/LICENSE) | Optional shared runtime, only with `CYFOLD_TRACE=ON` |
 | [CyDoc 0.2.0](https://github.com/MrMybal/CyDoc) | [MIT](Documentation/DocData/CyDoc.LICENSE.txt) | Documentation reader and generation |
 | [marked](https://github.com/markedjs/marked), [PrismJS](https://github.com/PrismJS/prism), [esbuild](https://github.com/evanw/esbuild) | [MIT notices](Documentation/DocData/THIRD_PARTY_NOTICES.txt) | Documentation generation; independent of Core |
 | [TypeScript](https://github.com/microsoft/TypeScript) | [Apache-2.0](https://github.com/microsoft/TypeScript/blob/main/LICENSE.txt) | Building the CyDoc toolchain |

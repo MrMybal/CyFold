@@ -1,3 +1,5 @@
+#include "core/Trace.h"
+
 #include "cyfold/codec/BalancedCodec.h"
 
 #include "../core/FixedMath.h"
@@ -944,6 +946,7 @@ Status encodeBalancedBlock(
     std::span<const uint8_t> input,
     uint8_t level,
     std::vector<uint8_t>& outPayload) {
+    CYFOLD_TRACE_SCOPE("CyFold.Balanced.Encode");
     if (input.size() > kMaxBlockSize) {
         return Status::error(ErrorCode::InvalidArgument, "Balanced block input exceeds 64 KB");
     }
@@ -954,6 +957,7 @@ Status encodeParallelBalancedBlock(
     std::span<const uint8_t> input,
     uint8_t level,
     std::vector<uint8_t>& outPayload) {
+    CYFOLD_TRACE_SCOPE("CyFold.ParallelBalanced.Encode");
     if (input.size() > kParallelLayoutMaxBlockSize) {
         return Status::error(ErrorCode::InvalidArgument, "Parallel Balanced block input exceeds 256 KiB");
     }
@@ -967,12 +971,14 @@ Status encodeParallelBalancedBlock(
 Status decodeBalancedBlock(
     std::span<const uint8_t> payload,
     std::span<uint8_t> output) {
+    CYFOLD_TRACE_SCOPE("CyFold.Balanced.Decode");
     return decodeBalancedImpl<false>(payload, output);
 }
 
 Status decodeParallelBalancedBlock(
     std::span<const uint8_t> payload,
     std::span<uint8_t> output) {
+    CYFOLD_TRACE_SCOPE("CyFold.ParallelBalanced.Decode");
     return decodeBalancedImpl<true>(payload, output);
 }
 

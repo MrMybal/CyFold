@@ -1,15 +1,24 @@
+#include "core/Trace.h"
+
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include "cyfold/CyFold.h"
+
+#if CYFOLD_TRACE_ENABLED
+#include <CyInsightLib/CyInsight.hpp>
+#endif
 
 #if defined(CYFOLD_HAS_VULKAN_RUNNER) && CYFOLD_HAS_VULKAN_RUNNER
     #include "cyfold/gpu/VulkanRunner.h"
@@ -18,6 +27,7 @@
 namespace {
 
 bool readFileBytes(const std::string& path, std::vector<uint8_t>& out) {
+    CYFOLD_TRACE_SCOPE("CyFold.CLI.Read");
     std::ifstream ifs(path, std::ios::binary | std::ios::ate);
     if (!ifs.is_open()) {
         return false;
@@ -35,6 +45,7 @@ bool readFileBytes(const std::string& path, std::vector<uint8_t>& out) {
 }
 
 bool writeFileBytes(const std::string& path, std::span<const uint8_t> data) {
+    CYFOLD_TRACE_SCOPE("CyFold.CLI.Write");
     std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
     if (!ofs.is_open()) {
         return false;
@@ -117,6 +128,7 @@ void printUsage() {
         << "CyFold CLI v" << cyfold::versionString() << " (SIMD: "
         << cyfold::simdBackendName(cyfold::activeSimdBackend()) << ")\n"
         << "Usage:\n"
+        << "  cyfold_cli [--trace capture.cytrace] <command> [arguments]\n"
         << "  cyfold_cli compress <in> <out> [--profile fast|balanced|structured|texture|auto]\n"
         << "             [--level 1..9] [--layout classic|parallel]\n"
         << "             [--block-size 16384|32768|65536 (parallel: also 131072|262144)]\n"
@@ -129,6 +141,7 @@ void printUsage() {
 }
 
 int cmdCompress(int argc, char** argv) {
+    CYFOLD_TRACE_SCOPE("CyFold.CLI.Compress");
     if (argc < 4) {
         printUsage();
         return 1;
@@ -249,6 +262,7 @@ bool parseDecodeOptions(int argc, char** argv, int first, cyfold::DecodeLimits& 
 }
 
 int cmdDecompress(int argc, char** argv) {
+    CYFOLD_TRACE_SCOPE("CyFold.CLI.Decompress");
     if (argc < 4) {
         printUsage();
         return 1;
@@ -289,6 +303,7 @@ int cmdDecompress(int argc, char** argv) {
 }
 
 int cmdInspect(int argc, char** argv) {
+    CYFOLD_TRACE_SCOPE("CyFold.CLI.Inspect");
     if (argc < 3) {
         printUsage();
         return 1;
@@ -334,6 +349,7 @@ int cmdInspect(int argc, char** argv) {
 }
 
 int cmdBench(int argc, char** argv) {
+    CYFOLD_TRACE_SCOPE("CyFold.CLI.Bench");
     size_t sizeMb = 4u;
     for (int i = 2; i < argc; ++i) {
         uint64_t n = 0u;
@@ -382,6 +398,7 @@ int cmdBench(int argc, char** argv) {
 }
 
 int cmdVerifyGpu(int argc, char** argv) {
+    CYFOLD_TRACE_SCOPE("CyFold.CLI.VerifyGPU");
 #if defined(CYFOLD_HAS_VULKAN_RUNNER) && CYFOLD_HAS_VULKAN_RUNNER
     if (argc < 3) {
         printUsage();
@@ -441,9 +458,7 @@ int cmdVerifyGpu(int argc, char** argv) {
 #endif
 }
 
-} // namespace
-
-int main(int argc, char** argv) {
+int runCommand(int argc, char** argv) {
     if (argc < 2) {
         printUsage();
         return 1;
@@ -456,4 +471,65 @@ int main(int argc, char** argv) {
     if (cmd == "verify-gpu") return cmdVerifyGpu(argc, argv);
     printUsage();
     return 1;
+}
+
+#if CYFOLD_TRACE_ENABLED
+int runTracedCommand(int argc, char** argv, const char* path) {
+    cyi::Session session;
+    cyi::Config config;
+    config.file = path;
+    config.max_threads = std::max<size_t>(32u, static_cast<size_t>(std::thread::hardware_concurrency()) + 2u);
+    config.events_per_thread = 8192u;
+    std::string error;
+    const bool tracing = session.Start(config, error);
+    if (!tracing) {
+        std::cerr << "Unable to start trace: " << error << "; continuing command.\n";
+    }
+    CYFOLD_TRACE_THREAD_NAME("CyFold CLI");
+    CYI_FRAME_BEGIN(0);
+    int result;
+    {
+        CYFOLD_TRACE_SCOPE("CyFold.CLI.Command");
+        result = runCommand(argc, argv);
+        if (result != 0) {
+            CYFOLD_TRACE_LOG(Error, "CyFold.CLI", "Command failed; see command output for details");
+        }
+    }
+    CYI_FRAME_END();
+    // Command-owned job systems and Vulkan runners have returned and joined
+    // their workers before the application closes the session.
+    session.Stop();
+    if (tracing) {
+        try {
+            const auto snapshot = session.Read();
+            if (!snapshot.error.empty()) {
+                std::cerr << "Trace error: " << snapshot.error << "\n";
+            }
+            if (snapshot.dropped != 0u || snapshot.oversized != 0u) {
+                std::cerr << "Trace contains dropped or oversized events; timings may be incomplete.\n";
+            }
+        } catch (const std::exception& e) {
+            std::cerr << "Unable to read trace summary: " << e.what() << "\n";
+        }
+    }
+    return result;
+}
+#endif
+
+} // namespace
+
+int main(int argc, char** argv) {
+    if (argc > 1 && std::string_view(argv[1]) == "--trace") {
+        if (argc < 4 || argv[2][0] == '\0') {
+            std::cerr << "Expected --trace <capture.cytrace> followed by a command.\n";
+            return 1;
+        }
+#if CYFOLD_TRACE_ENABLED
+        return runTracedCommand(argc - 2, argv + 2, argv[2]);
+#else
+        std::cerr << "Trace capture requires building CyFold with -DCYFOLD_TRACE=ON.\n";
+        return 1;
+#endif
+    }
+    return runCommand(argc, argv);
 }
