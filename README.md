@@ -9,7 +9,7 @@
     <td width="400" align="center" valign="middle"><strong>CyFold</strong></td>
     <td width="300" align="right" valign="top">
       <p><sub>Library license</sub><br><a href="LICENSE"><strong>MIT</strong></a></p>
-      <p><sub>Version</sub><br><a href="VERSION.md"><strong>0.2.0</strong></a><br><strong>Runtime streaming &amp; hardening</strong></p>
+      <p><sub>Version</sub><br><a href="VERSION.md"><strong>0.3.0</strong></a><br><strong>Parallel frame layout</strong></p>
     </td>
   </tr>
 </table>
@@ -18,7 +18,7 @@
 
 A standalone C++20 compression library for asset streaming, numerical arrays and block-compressed textures. Compress on the CPU, then decode the same `.cyfold` frame with CPU SIMD or Slang compute shaders targeting Vulkan 1.3.
 
-> **0.2.0 · Runtime streaming & hardening**
+> **0.3.0 · Parallel frame layout**
 >
 > Build from source. Read the [version notes and limitations](VERSION.md) before integrating. An Alpha, Beta or Stable designation has not been established.
 
@@ -113,7 +113,7 @@ CyFold uses the [MIT license](LICENSE), copyright © 2026 MrMybal CyberAlien.
 | --- | --- | --- |
 | [volk](https://github.com/zeux/volk) | [MIT](third_party/licenses/volk.LICENSE.md) | Optional Vulkan runner; not used by Core |
 | [Vulkan-Headers](https://github.com/KhronosGroup/Vulkan-Headers) | [Apache-2.0 OR MIT, per header](third_party/licenses/vulkan-headers.LICENSE.md) | Optional Vulkan runner |
-| [CyInsightLib 0.1.0](https://github.com/MrMybal/CyInsightLib) | [MIT](https://github.com/MrMybal/CyInsightLib/blob/fc67532b4e4d4a848820e537b594ccb003ef3895/LICENSE) | Optional shared runtime, only with `CYFOLD_TRACE=ON` |
+| [CyInsightLib 0.1.1](https://github.com/MrMybal/CyInsightLib) | [MIT](https://github.com/MrMybal/CyInsightLib/blob/v0.1.1/LICENSE) | Optional shared runtime, only with `CYFOLD_TRACE=ON` |
 | [CyDoc 0.2.0](https://github.com/MrMybal/CyDoc) | [MIT](Documentation/DocData/CyDoc.LICENSE.txt) | Documentation reader and generation |
 | [marked](https://github.com/markedjs/marked), [PrismJS](https://github.com/PrismJS/prism), [esbuild](https://github.com/evanw/esbuild) | [MIT notices](Documentation/DocData/THIRD_PARTY_NOTICES.txt) | Documentation generation; independent of Core |
 | [TypeScript](https://github.com/microsoft/TypeScript) | [Apache-2.0](https://github.com/microsoft/TypeScript/blob/main/LICENSE.txt) | Building the CyDoc toolchain |

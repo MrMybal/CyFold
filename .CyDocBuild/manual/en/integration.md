@@ -5,7 +5,7 @@ description: Use installed targets, the CyKive adapter and shared shader paths.
 section: Integration
 parent: overview
 order: 50
-revision: 1
+revision: 2
 previous: gpu
 next: format
 ---
@@ -33,7 +33,7 @@ target_link_libraries(example PRIVATE CyFold::Core)
 
 ## CyKive adapter {#cykive}
 
-Build CyFold with an installed CyKive package visible through `CMAKE_PREFIX_PATH`. `CYFOLD_BUILD_CYKIVE_BRIDGE` defaults to ON, but the adapter is skipped when CyKive is not found. Use OFF for a standalone build that must not discover a nearby CyKive installation.
+Build CyFold with an installed CyKive package visible through `CMAKE_PREFIX_PATH`. `CYFOLD_BUILD_CYKIVE_BRIDGE` defaults to ON, but the adapter is skipped when CyKive is not found. Without one, the build looks in the official prefixes of sibling `CyKive`, `CySkalyr` and `CySokl` checkouts (`build/install` on Windows, `build/install-linux` on Linux): the CyKive package needs the CySkalyr and CySokl packages it was installed against. Use OFF for a standalone build that must not discover a nearby CyKive installation.
 
 ```cmake
 find_package(CyKive CONFIG REQUIRED)

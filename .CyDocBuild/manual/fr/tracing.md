@@ -5,7 +5,7 @@ description: Capturer les tâches CPU, les workers, les métriques, les erreurs 
 section: Intégration
 parent: integration
 order: 55
-sourceRevision: 1
+sourceRevision: 2
 ---
 
 ## Activer l’instrumentation {#build}
@@ -19,7 +19,7 @@ cmake --build --preset windows-msvc-gpu
 
 Remplacez `<slang-sdk>` par votre SDK ; une compilation CPU peut utiliser `windows-msvc-release`. Le suivi est indépendant des optimisations Debug/Release. Utilisez des répertoires distincts pour conserver les deux variantes.
 
-La configuration réutilise d’abord `CyInsightLib::CyInsightLib` si l’application parente le fournit, puis cherche un paquet CyInsightLib 0.1.0 installé. Sinon, elle récupère le dépôt GitHub officiel à la révision `fc67532b4e4d4a848820e537b594ccb003ef3895` et construit un runtime partagé unique. L’accès à ce dépôt privé utilise votre gestionnaire d’identifiants Git habituel. Aucun identifiant ne doit figurer dans les fichiers CMake ou les URL.
+La configuration réutilise d’abord `CyInsightLib::CyInsightLib` si l’application parente le fournit, puis cherche un paquet CyInsightLib 0.1.1 installé. Sinon, elle récupère le dépôt GitHub officiel à la révision `bc844721f2c1be0d037cc506be4f7d0d921329a4` (tag `v0.1.1`) et construit un runtime partagé unique. Aucun identifiant ne doit figurer dans les fichiers CMake ou les URL.
 
 Pour configurer hors ligne avec des sources locales, réglez `FETCHCONTENT_SOURCE_DIR_CYINSIGHTLIB`, ou fournissez un paquet installé dans `CMAKE_PREFIX_PATH`. CyFold ne modifie et n’instrumente ni CyKive, ni volk, ni Vulkan-Headers, ni CyInsightLib.
 

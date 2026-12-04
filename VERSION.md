@@ -1,6 +1,6 @@
 # CyFold Version History
 
-## Unreleased
+## 0.3.0 (2026-12-04)
 
 Classic-layout frames (the default) are written byte for byte as in 0.2.0 and stay readable both ways. Parallel-layout frames (container version 2) cannot be read by 0.2.0 or older decoders.
 
@@ -17,6 +17,10 @@ Classic-layout frames (the default) are written byte for byte as in 0.2.0 and st
 - Fixed: Texture GPU decode of BC4 / BC5 / BC7 / ASTC on Adreno 740 (Meta Quest 3), classic and parallel layouts: the driver miscompiled strided byte reads of the stage buffer; the reassembly now uses aligned word loads only. GPU suites pass on NVIDIA RTX 3090, AMD RDNA2 iGPU, Adreno 740 and lavapipe; `VulkanRunner::subgroupSize()` reports the device subgroup size.
 - Fixed: GCC Debug builds with `-Werror` (AVX-512 gather intrinsics, measurement suite warnings).
 - Fixed: data race in the parallel-layout GPU decoders. Several threads stored the same value to one groupshared flag (`s_pendStamp`, subgroup-layout flag), which is undefined behaviour under the Vulkan memory model; these stores are now atomic, at no measurable cost. Found by the GPU-assisted validation race detector; both GPU suites now pass the Khronos validation layer (core, synchronization, GPU-assisted) with 0 errors on RTX 3090 and AMD RDNA2.
+- Optional tracing (`CYFOLD_TRACE=ON`) pins CyInsightLib 0.1.1: `find_package` / `find_dependency(CyInsightLib 0.1.1)` and fetched revision `bc844721f2c1be0d037cc506be4f7d0d921329a4` (tag `v0.1.1`). CyFold's instrumentation uses it unchanged.
+- CyKive adapter discovery: the official CyKive 0.4.1 prefix now exports its CySkalyr adapter, so CyFold also looks in the sibling CySkalyr (0.11.1) and CySokl (0.3.1) prefixes (`build/install` on Windows, `build/install-linux` on Linux). Without them `CyFold::CyKiveCodec` was silently skipped.
+- Fixed: a traced Windows build copies the shared CyInsightLib runtime beside the executables once, through one `cyfold_deploy_trace_runtime` target. A POST_BUILD copy per executable let parallel links write the same DLL and fail ("Permission denied").
+- Fixed: a traced build under Clang no longer warns on the `__COUNTER__` of CyInsightLib's macros under `-Wpedantic` (C2y extension in Clang 23): CyFold's targets get `-Wno-c2y-extensions` when the compiler knows it.
 
 ## 0.2.0 (2026-11-28)
 

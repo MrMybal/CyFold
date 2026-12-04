@@ -9,7 +9,7 @@
     <td width="400" align="center" valign="middle"><strong>CyFold</strong></td>
     <td width="300" align="right" valign="top">
       <p><sub>Licence de la bibliothèque</sub><br><a href="LICENSE"><strong>MIT</strong></a></p>
-      <p><sub>Version</sub><br><a href="VERSION.fr.md"><strong>0.2.0</strong></a><br><strong>Streaming d’exécution et durcissement</strong></p>
+      <p><sub>Version</sub><br><a href="VERSION.fr.md"><strong>0.3.0</strong></a><br><strong>Layout de trame parallèle</strong></p>
     </td>
   </tr>
 </table>
@@ -18,7 +18,7 @@
 
 Bibliothèque autonome de compression C++20 pour le streaming de ressources, les tableaux numériques et les textures compressées par blocs. Compressez sur CPU, puis décompressez la même trame `.cyfold` avec le SIMD CPU ou les shaders de calcul Slang ciblant Vulkan 1.3.
 
-> **0.2.0 · Streaming d’exécution et durcissement**
+> **0.3.0 · Layout de trame parallèle**
 >
 > Compilation depuis les sources. Consultez les [notes de version et limites](VERSION.fr.md) avant intégration. Aucun statut Alpha, Beta ou Stable n’a été établi.
 
@@ -113,7 +113,7 @@ CyFold utilise la [licence MIT](LICENSE), copyright © 2026 MrMybal CyberAlien.
 | --- | --- | --- |
 | [volk](https://github.com/zeux/volk) | [MIT](third_party/licenses/volk.LICENSE.md) | Moteur Vulkan facultatif ; absent du cœur |
 | [Vulkan-Headers](https://github.com/KhronosGroup/Vulkan-Headers) | [Apache-2.0 OR MIT, selon l’en-tête](third_party/licenses/vulkan-headers.LICENSE.md) | Moteur Vulkan facultatif |
-| [CyInsightLib 0.1.0](https://github.com/MrMybal/CyInsightLib) | [MIT](https://github.com/MrMybal/CyInsightLib/blob/fc67532b4e4d4a848820e537b594ccb003ef3895/LICENSE) | Runtime partagé facultatif, seulement avec `CYFOLD_TRACE=ON` |
+| [CyInsightLib 0.1.1](https://github.com/MrMybal/CyInsightLib) | [MIT](https://github.com/MrMybal/CyInsightLib/blob/v0.1.1/LICENSE) | Runtime partagé facultatif, seulement avec `CYFOLD_TRACE=ON` |
 | [CyDoc 0.2.0](https://github.com/MrMybal/CyDoc) | [MIT](Documentation/DocData/CyDoc.LICENSE.txt) | Lecteur documentaire et génération |
 | [marked](https://github.com/markedjs/marked), [PrismJS](https://github.com/PrismJS/prism), [esbuild](https://github.com/evanw/esbuild) | [Notices MIT](Documentation/DocData/THIRD_PARTY_NOTICES.txt) | Génération documentaire ; indépendante du cœur |
 | [TypeScript](https://github.com/microsoft/TypeScript) | [Apache-2.0](https://github.com/microsoft/TypeScript/blob/main/LICENSE.txt) | Compilation des outils CyDoc |

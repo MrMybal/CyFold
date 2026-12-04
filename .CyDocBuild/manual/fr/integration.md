@@ -5,7 +5,7 @@ description: Utiliser les cibles installées, le pont CyKive et les chemins des 
 section: Intégration
 parent: overview
 order: 50
-sourceRevision: 1
+sourceRevision: 2
 previous: gpu
 next: format
 ---
@@ -33,7 +33,7 @@ target_link_libraries(example PRIVATE CyFold::Core)
 
 ## Adaptateur CyKive {#cykive}
 
-Compilez CyFold avec un paquet CyKive installé visible dans `CMAKE_PREFIX_PATH`. `CYFOLD_BUILD_CYKIVE_BRIDGE` vaut ON par défaut, mais l’adaptateur est omis si CyKive est introuvable. Utilisez OFF pour une compilation autonome qui ne doit pas découvrir une installation CyKive voisine.
+Compilez CyFold avec un paquet CyKive installé visible dans `CMAKE_PREFIX_PATH`. `CYFOLD_BUILD_CYKIVE_BRIDGE` vaut ON par défaut, mais l’adaptateur est omis si CyKive est introuvable. Sinon, la configuration cherche dans les préfixes officiels des dépôts voisins `CyKive`, `CySkalyr` et `CySokl` (`build/install` sous Windows, `build/install-linux` sous Linux) : le paquet CyKive a besoin des paquets CySkalyr et CySokl avec lesquels il a été installé. Utilisez OFF pour une compilation autonome qui ne doit pas découvrir une installation CyKive voisine.
 
 ```cmake
 find_package(CyKive CONFIG REQUIRED)

@@ -1,6 +1,6 @@
 # Historique des versions de CyFold
 
-## Non publié
+## 0.3.0 (2026-12-04)
 
 Les trames au layout classique (par défaut) sont écrites octet pour octet comme en 0.2.0 et restent lisibles dans les deux sens. Les trames au layout parallèle (version de conteneur 2) ne sont pas lisibles par les décodeurs 0.2.0 ou antérieurs.
 
@@ -17,6 +17,10 @@ Les trames au layout classique (par défaut) sont écrites octet pour octet comm
 - Corrigé : décompression GPU Texture BC4 / BC5 / BC7 / ASTC sur Adreno 740 (Meta Quest 3), layouts classique et parallèle : le pilote compilait mal les lectures d’octets à pas fixe dans le tampon intermédiaire ; le réassemblage n’utilise plus que des lectures de mots alignés. Les suites GPU passent sur NVIDIA RTX 3090, iGPU AMD RDNA2, Adreno 740 et lavapipe ; `VulkanRunner::subgroupSize()` indique la taille de sous-groupe du périphérique.
 - Corrigé : compilation GCC Debug avec `-Werror` (intrinsèques gather AVX-512, avertissements de la suite de mesures).
 - Corrigé : course de données dans les décodeurs GPU du layout parallèle. Plusieurs fils écrivaient la même valeur dans un même indicateur en mémoire partagée (`s_pendStamp`, indicateur de disposition des sous-groupes), ce qui est un comportement indéfini selon le modèle mémoire Vulkan ; ces écritures sont désormais atomiques, sans coût mesurable. Trouvé par le détecteur de courses de la validation assistée par GPU ; les deux suites GPU passent la couche de validation Khronos (de base, synchronisation, assistée par GPU) avec 0 erreur sur RTX 3090 et AMD RDNA2.
+- La trace facultative (`CYFOLD_TRACE=ON`) fige CyInsightLib 0.1.1 : `find_package` / `find_dependency(CyInsightLib 0.1.1)` et révision récupérée `bc844721f2c1be0d037cc506be4f7d0d921329a4` (tag `v0.1.1`). L’instrumentation de CyFold l’utilise sans changement.
+- Découverte de l’adaptateur CyKive : le préfixe officiel de CyKive 0.4.1 exporte désormais son adaptateur CySkalyr ; CyFold cherche donc aussi dans les préfixes voisins de CySkalyr (0.11.1) et CySokl (0.3.1) (`build/install` sous Windows, `build/install-linux` sous Linux). Sans eux, `CyFold::CyKiveCodec` était omis sans message.
+- Corrigé : une compilation tracée sous Windows copie le runtime partagé CyInsightLib une seule fois à côté des exécutables, par une cible `cyfold_deploy_trace_runtime`. Une copie POST_BUILD par exécutable laissait des liaisons parallèles écrire la même DLL et échouer (« Permission denied »).
+- Corrigé : une compilation tracée sous Clang ne signale plus le `__COUNTER__` des macros CyInsightLib avec `-Wpedantic` (extension C2y dans Clang 23) : les cibles de CyFold reçoivent `-Wno-c2y-extensions` quand le compilateur le connaît.
 
 ## 0.2.0 (2026-11-28)
 

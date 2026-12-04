@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 
 project(CyFold
-    VERSION 0.2.0
+    VERSION 0.3.0
     DESCRIPTION "Standalone C++20 + Slang GPU-native high-performance compression library"
     LANGUAGES C CXX
 )
@@ -55,6 +55,9 @@ function(cyfold_apply_compiler_flags TARGET_NAME)
             # -mfma), which would make float-based encoder heuristics (texture RDO) platform-dependent.
             -ffp-contract=off
         )
+        if(CYFOLD_COUNTER_WARNING_OFF)
+            target_compile_options(${TARGET_NAME} PRIVATE ${CYFOLD_COUNTER_WARNING_OFF})
+        endif()
         if(CYFOLD_SANITIZE_ADDRESS)
             target_compile_options(${TARGET_NAME} PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer)
             target_link_options(${TARGET_NAME} PUBLIC -fsanitize=address,undefined)
@@ -111,11 +114,28 @@ set(CYFOLD_HAS_CYKIVE_BRIDGE FALSE)
 # CyFold::CyKiveCodec (opt-in bridge implementing cykive::ICompressionCodec)
 # ---------------------------------------------------------------------------
 if(CYFOLD_BUILD_CYKIVE_BRIDGE)
-    set(_cyfold_cykive_hints)
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../CyKive/build/install/lib/cmake/CyKive")
-        list(APPEND _cyfold_cykive_hints "${CMAKE_CURRENT_SOURCE_DIR}/../CyKive/build/install")
+    # Official prefixes of the sibling checkouts. The CyKive package is installed with its
+    # CySkalyr adapter, so it also needs the CySkalyr and CySokl prefixes it was built against.
+    # They come after the caller's CMAKE_PREFIX_PATH, which keeps precedence.
+    set(_cyfold_sibling_prefix "")
+    if(WIN32)
+        set(_cyfold_sibling_prefix install)
+    elseif(ANDROID AND ANDROID_ABI)
+        set(_cyfold_sibling_prefix install-android-${ANDROID_ABI})
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        set(_cyfold_sibling_prefix install-linux)
     endif()
-    find_package(CyKive CONFIG QUIET HINTS ${_cyfold_cykive_hints})
+    set(_cyfold_saved_prefix_path "${CMAKE_PREFIX_PATH}")
+    if(_cyfold_sibling_prefix)
+        foreach(_cyfold_sibling IN ITEMS CyKive CySkalyr CySokl)
+            set(_cyfold_dir "${CMAKE_CURRENT_SOURCE_DIR}/../${_cyfold_sibling}/build/${_cyfold_sibling_prefix}")
+            if(EXISTS "${_cyfold_dir}/lib/cmake/${_cyfold_sibling}")
+                list(APPEND CMAKE_PREFIX_PATH "${_cyfold_dir}")
+            endif()
+        endforeach()
+    endif()
+    find_package(CyKive CONFIG QUIET)
+    set(CMAKE_PREFIX_PATH "${_cyfold_saved_prefix_path}")
     if(TARGET CyKive::Core)
         add_library(cyfold_cykive_codec STATIC
             src/bridge/CyKiveCodec.cpp

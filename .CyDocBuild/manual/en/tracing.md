@@ -5,7 +5,7 @@ description: Capture CyFold CPU work, worker threads, metrics, errors and Vulkan
 section: Integration
 parent: integration
 order: 55
-revision: 1
+revision: 2
 ---
 
 ## Enable instrumentation {#build}
@@ -19,7 +19,7 @@ cmake --build --preset windows-msvc-gpu
 
 Replace `<slang-sdk>` with your SDK directory; a CPU-only build can use `windows-msvc-release` instead. The trace switch is independent of Debug/Release optimization. Configure a separate build directory when you want to keep both variants.
 
-The build first reuses `CyInsightLib::CyInsightLib` if the parent application provides it, then tries an installed CyInsightLib 0.1.0 package. Otherwise it fetches the official GitHub repository at revision `fc67532b4e4d4a848820e537b594ccb003ef3895` and builds one shared runtime. Access to this private repository uses your usual Git credential manager. No credentials belong in CMake files or URLs.
+The build first reuses `CyInsightLib::CyInsightLib` if the parent application provides it, then tries an installed CyInsightLib 0.1.1 package. Otherwise it fetches the official GitHub repository at revision `bc844721f2c1be0d037cc506be4f7d0d921329a4` (tag `v0.1.1`) and builds one shared runtime. No credentials belong in CMake files or URLs.
 
 To configure offline with local sources, set `FETCHCONTENT_SOURCE_DIR_CYINSIGHTLIB`; alternatively supply an installed package in `CMAKE_PREFIX_PATH`. CyFold does not modify or instrument CyKive, volk, Vulkan-Headers or CyInsightLib itself.
 

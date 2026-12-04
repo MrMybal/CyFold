@@ -3,7 +3,7 @@
 include(CMakeFindDependencyMacro)
 set(CyFold_TRACE_ENABLED @CYFOLD_TRACE@)
 if(CyFold_TRACE_ENABLED AND NOT TARGET CyInsightLib::CyInsightLib)
-    find_dependency(CyInsightLib 0.1.0 CONFIG)
+    find_dependency(CyInsightLib 0.1.1 CONFIG)
 endif()
 if(@CYFOLD_HAS_CYKIVE_BRIDGE@)
     find_dependency(CyKive CONFIG QUIET)
