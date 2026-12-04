@@ -1,5 +1,11 @@
 # Historique des versions de CyFold
 
+## 0.3.1 (2026-12-04)
+
+Validé avec les préfixes officiels de CySkalyr 0.12.0, avec CySokl 0.3.1 et CyKive 0.4.1. Aucun changement d’interface, de format ni de résultat : trames, API et cibles du paquet sont celles de 0.3.0.
+
+- L’adaptateur `CyFold::CyKiveCodec` est trouvé par le préfixe voisin de CyKive 0.4.1, dont le paquet accepte CySkalyr 0.12.0 (`SameMajorVersion`) ; CyFold ne fige lui-même aucune version de CySkalyr.
+
 ## 0.3.0 (2026-12-04)
 
 Les trames au layout classique (par défaut) sont écrites octet pour octet comme en 0.2.0 et restent lisibles dans les deux sens. Les trames au layout parallèle (version de conteneur 2) ne sont pas lisibles par les décodeurs 0.2.0 ou antérieurs.

@@ -1,5 +1,11 @@
 # CyFold Version History
 
+## 0.3.1 (2026-12-04)
+
+Validated against the official prefixes of CySkalyr 0.12.0, with CySokl 0.3.1 and CyKive 0.4.1. No interface, format or result change: frames, API and package targets are those of 0.3.0.
+
+- The `CyFold::CyKiveCodec` adapter is found through the sibling CyKive 0.4.1 prefix, whose package accepts CySkalyr 0.12.0 (`SameMajorVersion`); CyFold itself pins no CySkalyr version.
+
 ## 0.3.0 (2026-12-04)
 
 Classic-layout frames (the default) are written byte for byte as in 0.2.0 and stay readable both ways. Parallel-layout frames (container version 2) cannot be read by 0.2.0 or older decoders.

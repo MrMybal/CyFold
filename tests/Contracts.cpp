@@ -84,7 +84,7 @@ void testSharedStructContracts() {
     static_assert(alignof(cyfold::gpu::TextureBlockHeader) == 16u);
     static_assert(sizeof(cyfold::gpu::DispatchDesc) == 32u);
     static_assert(alignof(cyfold::gpu::DispatchDesc) == 16u);
-    CHECK(cyfold::versionString() == "0.3.0");
+    CHECK(cyfold::versionString() == "0.3.1");
 }
 
 void testSimdDispatchAndParity() {

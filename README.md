@@ -9,7 +9,7 @@
     <td width="400" align="center" valign="middle"><strong>CyFold</strong></td>
     <td width="300" align="right" valign="top">
       <p><sub>Library license</sub><br><a href="LICENSE"><strong>MIT</strong></a></p>
-      <p><sub>Version</sub><br><a href="VERSION.md"><strong>0.3.0</strong></a><br><strong>Parallel frame layout</strong></p>
+      <p><sub>Version</sub><br><a href="VERSION.md"><strong>0.3.1</strong></a><br><strong>Parallel frame layout</strong></p>
     </td>
   </tr>
 </table>
@@ -18,7 +18,7 @@
 
 A standalone C++20 compression library for asset streaming, numerical arrays and block-compressed textures. Compress on the CPU, then decode the same `.cyfold` frame with CPU SIMD or Slang compute shaders targeting Vulkan 1.3.
 
-> **0.3.0 · Parallel frame layout**
+> **0.3.1 · Parallel frame layout**
 >
 > Build from source. Read the [version notes and limitations](VERSION.md) before integrating. An Alpha, Beta or Stable designation has not been established.
 

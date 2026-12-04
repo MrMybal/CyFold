@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 
 project(CyFold
-    VERSION 0.3.0
+    VERSION 0.3.1
     DESCRIPTION "Standalone C++20 + Slang GPU-native high-performance compression library"
     LANGUAGES C CXX
 )
